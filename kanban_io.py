@@ -354,14 +354,22 @@ def kanban_lock(workspace: str) -> Iterator[None]:
     try:
         if sys.platform == "win32":
             import msvcrt
-            # The region may extend past EOF, including on a new lock file.
-            # LK_LOCK reports EDEADLK after ten tries. A sync can take longer.
+            # Lock 1 byte at offset 0; LK_LOCK blocks until acquired.
+            # msvcrt.locking requires a non-empty file region, so write a
+            # placeholder byte if the file is empty. The region may extend
+            # past EOF, including on a new lock file.
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+            # LK_LOCK reports EDEADLK/EDEADLOCK after ten tries (ten seconds
+            # of contention). A sync can take longer while waiting for
+            # GitHub, so retry until acquired.
             while True:
                 try:
                     msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
                     break
                 except OSError as exc:
-                    if exc.errno != errno.EDEADLK:
+                    if exc.errno not in (errno.EDEADLK, errno.EDEADLOCK):
                         raise
             try:
                 yield

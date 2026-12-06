@@ -393,7 +393,7 @@ def test_unsent_create_preserves_previous_bindings_and_sync_time(board, monkeypa
     state_file = board.with_name(".kanban.json")
     bindings = {"Existing": {"item_id": "older-card", "status": "Todo"}}
     previous = {
-        "repo_node_id": "previous-repo", "project_id": "previous-project",
+        "repo_node_id": "repo", "project_id": "project",
         "tasks": bindings, "board_key": "original-board", "extra": ["preserve"],
     }
     checkpoint = (json.dumps(previous) + "\n").encode()
