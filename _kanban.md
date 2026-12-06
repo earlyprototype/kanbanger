@@ -18,6 +18,7 @@
 
 ## REVIEW
 *   [ ] Acquire the board lock before remote card creation
+*   [ ] Clarify task tool descriptions and the REVIEW gate (#29)
 
 ## DONE
 
