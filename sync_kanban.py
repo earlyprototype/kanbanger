@@ -538,6 +538,23 @@ class GitHubClient:
             )
     
     @staticmethod
+    def _created_item_id(payload: Dict) -> Optional[str]:
+        """Return the draft item ID from a CREATE payload when present."""
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return None
+        mutation = data.get("addProjectV2DraftIssue")
+        if not isinstance(mutation, dict):
+            return None
+        item = mutation.get("projectItem")
+        if not isinstance(item, dict):
+            return None
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id:
+            return item_id
+        return None
+
+    @staticmethod
     def _create_rejected(payload: Dict) -> bool:
         """Only a rejection of the request or mutation itself permits a new CREATE."""
         mutation = "addProjectV2DraftIssue"
@@ -593,7 +610,39 @@ class GitHubClient:
                 f"GitHub API returned status {response.status_code}: "
                 f"{response.text}"
             )
-            if creating and response.status_code in (401, 403, 429):
+            if creating and response.status_code in (401, 403, 407, 413, 422, 429):
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    if self._created_item_id(payload) is not None:
+                        return payload
+                    if response.status_code in (407, 413, 422):
+                        # The status confirms the request never executed. A
+                        # 407 proxy challenge and a 413 or 422 validation
+                        # rejection arrive before the mutation runs, so the
+                        # checkpoint is restored without GraphQL rejection
+                        # proof.
+                        raise GitHubRequestNotExecuted(message)
+                    if "errors" in payload:
+                        errors = payload["errors"]
+                        if not errors or not isinstance(errors, list) or not all(
+                            isinstance(error, dict) for error in errors
+                        ):
+                            raise GitHubAPIError(
+                                message + " with ambiguous GraphQL errors"
+                            )
+                        if not self._create_rejected(payload):
+                            raise GitHubAPIError(
+                                message + " with possible mutation execution"
+                            )
+                    else:
+                        data = payload.get("data")
+                        if data not in (None, {}, {"addProjectV2DraftIssue": None}):
+                            raise GitHubAPIError(
+                                message + " with unexpected mutation data"
+                            )
                 raise GitHubRequestNotExecuted(message)
             raise GitHubAPIError(message)
 

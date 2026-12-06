@@ -15,7 +15,7 @@ from urllib3.exceptions import ProxyError as Urllib3ProxyError
 
 import kanban_io
 from sync_kanban import ConfigurationError, GitHubAPIError, GitHubClient, LocalBoard
-from sync_kanban import StateManager, Syncer
+from sync_kanban import GitHubRequestNotExecuted, StateManager, Syncer
 
 
 class DraftProject(GitHubClient):
@@ -190,6 +190,158 @@ def test_retry_after_create_http_error(board, monkeypatch, status):
     else:
         assert project.cards == {}
         assert not board.with_name(".kanban.json").exists()
+    retry_and_check_binding(board, project)
+
+
+@pytest.mark.parametrize("status", [401, 403, 407, 413, 422, 429])
+@pytest.mark.parametrize("body", [
+    {"data": {"addProjectV2DraftIssue": {"projectItem": {"id": "card-1"}}}},
+    ({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": "card-1"}}},
+      "errors": [{"type": "FORBIDDEN",
+                  "path": ["addProjectV2DraftIssue", "projectItem"]}]}),
+], ids=["partial-data", "partial-data-with-nested-error"])
+def test_create_http_error_with_partial_mutation_data_binds(
+    board, monkeypatch, status, body
+):
+    project = DraftProject()
+    client = GitHubClient("offline")
+    monkeypatch.setattr(client, "get_repo_project", project.get_repo_project)
+    content = json.dumps(body).encode()
+
+    def partial_response(url, *, json, **kwargs):
+        if "addProjectV2DraftIssue" in json["query"]:
+            project._query(json["query"], json["variables"])
+            failed = requests.Response()
+            failed.status_code = status
+            failed._content = content
+            return failed
+        project._query(json["query"], json["variables"])
+        ok = requests.Response()
+        ok.status_code = 200
+        ok._content = b"{}"
+        return ok
+
+    monkeypatch.setattr(requests, "post", partial_response)
+    sync(board, client)
+
+    assert list(project.cards) == ["card-1"]
+    saved = StateManager(str(board)).load()
+    assert saved["tasks"] == {"New": {"item_id": "card-1", "status": "Todo"}}
+    assert "pending_create" not in saved
+    retry_and_check_binding(board, project)
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+@pytest.mark.parametrize(("body", "detail"), [
+    ({"errors": [{"type": "FORBIDDEN",
+                  "path": ["addProjectV2DraftIssue", "projectItem"]}],
+      "data": None}, "possible mutation execution"),
+    ({"errors": [{"type": "RATE_LIMITED"}],
+      "data": {"addProjectV2DraftIssue": {"projectItem": None}}},
+     "possible mutation execution"),
+    ({"errors": [{"message": "Rate limit exceeded"}], "data": None},
+     "possible mutation execution"),
+    ({"errors": [], "data": None}, "ambiguous GraphQL errors"),
+    ({"errors": "unavailable", "data": None}, "ambiguous GraphQL errors"),
+    ({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": ""}}}},
+     "unexpected mutation data"),
+], ids=["nested-forbidden", "partial-result", "message-only",
+        "empty-errors", "string-errors", "empty-item-id"])
+def test_create_http_error_with_execution_evidence_keeps_intent(
+    board, monkeypatch, status, body, detail
+):
+    project = DraftProject()
+    client = GitHubClient("offline")
+    monkeypatch.setattr(client, "get_repo_project", project.get_repo_project)
+    content = json.dumps(body).encode()
+
+    def failed_response(url, *, json, **kwargs):
+        assert "addProjectV2DraftIssue" in json["query"]
+        project._query(json["query"], json["variables"])
+        response = requests.Response()
+        response.status_code = status
+        response._content = content
+        return response
+
+    monkeypatch.setattr(requests, "post", failed_response)
+    with pytest.raises(GitHubAPIError, match=f"status {status}.*{detail}") as caught:
+        sync(board, client)
+
+    assert not isinstance(caught.value, GitHubRequestNotExecuted)
+    saved = StateManager(str(board)).load()
+    assert saved["tasks"] == {}
+    assert saved["pending_create"]["title"] == "New"
+    retry_and_check_binding(board, project)
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+@pytest.mark.parametrize("body", [
+    {"errors": [{"type": "RATE_LIMITED"}], "data": None},
+    ({"errors": [{"extensions": {"code": "RATE_LIMITED"},
+                  "path": ["addProjectV2DraftIssue"]}],
+      "data": {"addProjectV2DraftIssue": None}}),
+    ({"errors": [{"type": "FORBIDDEN", "path": ["addProjectV2DraftIssue"]}],
+      "data": {"addProjectV2DraftIssue": None}}),
+    {"data": None},
+    {"data": {}},
+    {"data": {"addProjectV2DraftIssue": None}},
+], ids=["request-rate-limit", "mutation-rate-limit", "mutation-forbidden",
+        "null-data", "empty-data", "null-mutation"])
+def test_create_http_error_with_confirmed_rejection_clears_intent(
+    board, monkeypatch, status, body
+):
+    project = DraftProject()
+    client = GitHubClient("offline")
+    monkeypatch.setattr(client, "get_repo_project", project.get_repo_project)
+    content = json.dumps(body).encode()
+
+    def failed_response(url, *, json, **kwargs):
+        assert "addProjectV2DraftIssue" in json["query"]
+        response = requests.Response()
+        response.status_code = status
+        response._content = content
+        return response
+
+    monkeypatch.setattr(requests, "post", failed_response)
+    with pytest.raises(GitHubRequestNotExecuted, match=f"status {status}"):
+        sync(board, client)
+
+    assert project.cards == {}
+    assert not board.with_name(".kanban.json").exists()
+    retry_and_check_binding(board, project)
+
+
+@pytest.mark.parametrize("status", [407, 413, 422])
+@pytest.mark.parametrize("raw", [
+    b"",
+    b"<html><body>Proxy authentication required</body></html>",
+    {"message": "Validation Failed", "errors": [
+        {"resource": "Project", "code": "custom", "field": "title"}]},
+    {"errors": [{"message": "Request too large"}], "data": None},
+    {"unexpected": ["shape"]},
+], ids=["empty-body", "proxy-html", "rest-validation-errors",
+        "unrecognized-errors", "unexpected-shape"])
+def test_create_pre_execution_http_error_clears_intent(
+    board, monkeypatch, status, raw
+):
+    project = DraftProject()
+    client = GitHubClient("offline")
+    monkeypatch.setattr(client, "get_repo_project", project.get_repo_project)
+    content = raw if isinstance(raw, bytes) else json.dumps(raw).encode()
+
+    def failed_response(url, *, json, **kwargs):
+        assert "addProjectV2DraftIssue" in json["query"]
+        response = requests.Response()
+        response.status_code = status
+        response._content = content
+        return response
+
+    monkeypatch.setattr(requests, "post", failed_response)
+    with pytest.raises(GitHubRequestNotExecuted, match=f"status {status}"):
+        sync(board, client)
+
+    assert project.cards == {}
+    assert not board.with_name(".kanban.json").exists()
     retry_and_check_binding(board, project)
 
 

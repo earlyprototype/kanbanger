@@ -205,6 +205,91 @@ def test_hook_accepts_synced_task_named_pending_create_with_only_packaged_cli(tm
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def _run_hook_with_python_fallback(
+    cwd: Path, python_name: str
+) -> subprocess.CompletedProcess:
+    """Invoke the hook with no kanban-sync on PATH, only a bare interpreter.
+
+    hook-bin carries a copy of the running interpreter under the probed
+    name (`python3` or `python`) plus the Windows runtime DLL beside it
+    so the relocated copy starts with PATH restricted to hook-bin.
+    PYTHONPATH points at the repo so `python -m sync_kanban` resolves
+    the repo module even though kanban-sync is absent.
+    """
+    bash = _resolve_bash()
+    shutil.copy2(HOOK_PATH, cwd / "pre-commit")
+    hook_bin = cwd / "hook-bin"
+    hook_bin.mkdir()
+    exe = Path(sys.executable)
+    target = hook_bin / (python_name + (".exe" if exe.suffix else ""))
+    shutil.copy2(exe, target)
+    if sys.platform == "win32":
+        dll = exe.parent / (
+            f"python{sys.version_info.major}{sys.version_info.minor}.dll"
+        )
+        assert dll.is_file(), f"expected interpreter DLL at {dll}"
+        shutil.copy2(dll, hook_bin / dll.name)
+    assert shutil.which("kanban-sync", path=str(hook_bin)) is None
+    return subprocess.run(
+        [bash, "pre-commit"],
+        cwd=str(cwd),
+        env={
+            **os.environ,
+            "PATH": str(hook_bin),
+            "PYTHONPATH": str(REPO_ROOT),
+            "GITHUB_PROJECT_NUMBER": "unused",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=NON_TTY_TIMEOUT_SECS,
+    )
+
+
+@pytest.mark.parametrize("python_name", ["python3", "python"])
+def test_hook_python_fallback_accepts_current_checkpoint(
+    tmp_path: Path, python_name: str
+):
+    board = tmp_path / "_kanban.md"
+    board.write_text("## TODO\n* [ ] New\n", encoding="utf-8")
+    os.utime(board, (1, 1))
+    (tmp_path / ".kanban.json").write_text(json.dumps({
+        "tasks": {"New": {"item_id": "card-1", "status": "Todo"}},
+    }), encoding="utf-8")
+
+    result = _run_hook_with_python_fallback(tmp_path, python_name)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Kanban check passed" in result.stdout
+
+
+@pytest.mark.parametrize("python_name", ["python3", "python"])
+def test_hook_python_fallback_blocks_pending_create(
+    tmp_path: Path, python_name: str
+):
+    board = tmp_path / "_kanban.md"
+    board.write_text("## TODO\n* [ ] New\n", encoding="utf-8")
+    os.utime(board, (1, 1))
+    (tmp_path / ".kanban.json").write_text(json.dumps({
+        "tasks": {}, "project_id": "project",
+        "pending_create": {"title": "New", "token": "a" * 32},
+    }), encoding="utf-8")
+
+    result = _run_hook_with_python_fallback(tmp_path, python_name)
+    assert result.returncode != 0
+    output = result.stdout + result.stderr
+    assert "pending create" in output.lower()
+    assert "kanban-sync" in output
+    assert "Kanban check passed" not in output
+
+
+def test_hook_source_contains_python_module_fallback():
+    src = HOOK_PATH.read_text(encoding="utf-8")
+    assert "python3 -m sync_kanban --check-state" in src
+    assert "python -m sync_kanban --check-state" in src
+
+
 def test_non_tty_never_synced_blocks_commit_without_hanging(
     minimal_kanban_workspace_never_synced: Path,
 ):

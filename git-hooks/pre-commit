@@ -17,7 +17,16 @@ fi
 
 state_status=missing
 if [ -f ".kanban.json" ]; then
-    state_status=$(kanban-sync --check-state _kanban.md) || exit 1
+    if command -v kanban-sync >/dev/null 2>&1; then
+        state_status=$(kanban-sync --check-state _kanban.md) || exit 1
+    elif command -v python3 >/dev/null 2>&1; then
+        state_status=$(python3 -m sync_kanban --check-state _kanban.md) || exit 1
+    elif command -v python >/dev/null 2>&1; then
+        state_status=$(python -m sync_kanban --check-state _kanban.md) || exit 1
+    else
+        echo "Cannot check kanban sync state: kanban-sync and python not found" >&2
+        exit 1
+    fi
 fi
 
 if [ "$state_status" = missing ]; then
