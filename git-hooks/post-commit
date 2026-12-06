@@ -7,15 +7,36 @@ if git diff-tree --no-commit-id --name-only -r HEAD | grep -q "_kanban.md"; then
     echo ""
     echo "📋 Kanban was updated, syncing to GitHub..."
     
-    # Try to sync
+    # Run sync into a temp file so the exit code survives filtering.
+    # Success shows the short summary. Failure shows the full output so
+    # ownership and recovery diagnostics are visible, not hidden by the banner.
+    _kb_tmp=$(mktemp 2>/dev/null || echo ".kanban-sync-tmp")
+    _kb_code=0
     if command -v kanban-sync >/dev/null 2>&1; then
-        kanban-sync _kanban.md 2>&1 | grep -E "CREATE|UPDATE|ARCHIVE|OK|complete|ERROR" || true
+        kanban-sync _kanban.md >"$_kb_tmp" 2>&1
+        _kb_code=$?
     elif command -v python >/dev/null 2>&1; then
-        python -m sync_kanban _kanban.md 2>&1 | grep -E "CREATE|UPDATE|ARCHIVE|OK|complete|ERROR" || true
+        python -m sync_kanban _kanban.md >"$_kb_tmp" 2>&1
+        _kb_code=$?
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m sync_kanban _kanban.md >"$_kb_tmp" 2>&1
+        _kb_code=$?
     else
         echo "⚠️  Could not find kanban-sync command"
         echo "Run manually: kanban-sync _kanban.md"
+        echo ""
+        exit 0
     fi
+    if [ "$_kb_code" -ne 0 ]; then
+        echo "❌ Kanban sync failed (exit $_kb_code). Output:"
+        cat "$_kb_tmp"
+        echo ""
+        echo "Run manually: kanban-sync _kanban.md"
+        echo "If state needs recovery, inspect: kanban-sync _kanban.md --recover --dry-run"
+    else
+        grep -E "CREATE|UPDATE|ARCHIVE|PENDING|OK|complete|Error|ERROR|Ownership|conflict|WARNING|FAIL" "$_kb_tmp" || cat "$_kb_tmp"
+    fi
+    rm -f "$_kb_tmp"
     
     echo ""
 fi

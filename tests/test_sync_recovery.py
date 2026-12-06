@@ -1564,3 +1564,45 @@ def test_changed_mutation_target_is_left_alone(tmp_path, monkeypatch, action, ch
     else:
         assert project.writes == []
         assert path.read_bytes() == before
+
+
+def test_confirmed_legacy_with_agreeing_status_stays_pending_after_binding(
+    tmp_path, monkeypatch, capsys
+):
+    board = tmp_path / "_kanban.md"
+    board_at(board, "## TODO\n* [ ] Original\n")
+    project = Project()
+    item_id = project.create_draft_issue("project", "Original", "Legacy notes")
+    project.items[0]["status"] = "Todo"
+    path = tmp_path / ".kanban.json"
+    path.write_text(json.dumps({"tasks": {"Original": {"item_id": item_id, "status": "Todo"}}}))
+    preview = run(board, project, recover=True, preview=True)
+    assert preview["pending_legacy_claims"] == {item_id: "Original"}
+    report = run(board, project, recover=True, confirmed_legacy_item_ids=[item_id],
+                 review_token=preview["review_token"])
+    record = json.loads(path.read_bytes())["tasks"]["Original"]
+    assert record["recovered"] is True
+    assert record["status"] == "Todo"
+    project.items[0]["body"] += "\n" + report["pending_legacy_bindings"][item_id]
+    project.writes.clear()
+    run(board, project)
+    assert project.writes == []
+    board_at(board, "## DONE\n* [ ] Original\n")
+    run(board, project)
+    assert project.writes == []
+    assert "PENDING_UPDATE" in capsys.readouterr().out
+    board_at(board, "## TODO\n")
+    run(board, project)
+    assert project.writes == []
+    assert "PENDING_ARCHIVE" in capsys.readouterr().out
+    board_at(board, "## DONE\n* [ ] Original\n")
+    verify = project.verify_owned_draft
+
+    def convert_after_read(*args):
+        verify(*args)
+        project.items[0]["type"] = "Issue"
+
+    monkeypatch.setattr(project, "verify_owned_draft", convert_after_read)
+    run(board, project)
+    assert project.writes == []
+    assert "PENDING_UPDATE" in capsys.readouterr().out

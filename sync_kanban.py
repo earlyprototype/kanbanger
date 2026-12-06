@@ -1086,6 +1086,19 @@ class Syncer:
         # per-item saves already covered every mutation, but cheap and
         # keeps the existing "Sync complete" semantics intact.
         print(f"\nSaving state...")
+        incomplete = any(
+            op["action"] in ("PENDING_UPDATE", "PENDING_ARCHIVE")
+            or (op["action"] in ("CREATE", "UPDATE") and op["to_status"] not in status_options)
+            for op in plan["operations"]
+        )
+        if not incomplete:
+            # Record the verified board revision. A prose edit leaves tasks
+            # unchanged, so the sidecar bytes would match and the mtime check
+            # in pre-commit would fail forever. The hash proves this revision
+            # was verified. PENDING or skipped status writes leave the proof
+            # unchanged so the hook keeps blocking until sync completes.
+            self.state.state["synced_board_sha256"] = hashlib.sha256(
+                self.board.source.encode("utf-8")).hexdigest()
         self.state.save_unlocked()
         print(f"Sync complete!")
 

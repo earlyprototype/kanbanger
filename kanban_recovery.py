@@ -161,10 +161,11 @@ def inspect_drafts(items, board_key, stored, local, *, recover, sidecar_bound):
             record["status"] = item["status"]
         if marker:
             record["marked"] = True
-        if recover and (title not in stored or title not in local
+        if recover and (bound_id is None or title not in stored or title not in local
                         or local[title] != item["status"]
                         or stored[title]["status"] != item["status"]):
             # Status and archive writes on recovered items require an operator.
+            # A confirmed legacy claim stays pending even when statuses agree.
             record["recovered"] = True
         result.tasks[title] = record
 

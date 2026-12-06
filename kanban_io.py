@@ -460,6 +460,9 @@ def _validate_sync_state(state):
     titles = state.get("reviewed_create_titles", [])
     if not isinstance(titles, list) or not all(isinstance(title, str) and title.strip() for title in titles):
         raise ValueError("invalid reviewed_create_titles")
+    proof = state.get("synced_board_sha256")
+    if proof is not None and not (isinstance(proof, str) and re.fullmatch(r"[0-9a-f]{64}", proof)):
+        raise ValueError("invalid synced_board_sha256")
     version = state.get("schema_version", 0)
     if type(version) is not int or version < 0:
         raise ValueError("invalid schema_version")
