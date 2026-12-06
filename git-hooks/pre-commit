@@ -34,6 +34,26 @@ if [ ! -f ".kanban.json" ]; then
     fi
 fi
 
+# Sync proof check. The sync writes the verified board hash into the sidecar.
+# When the current board bytes match that hash, the board is synced even when
+# its mtime is newer. This covers prose edits that leave tasks unchanged.
+# Missing proof or missing Python falls through to the mtime check below.
+if command -v python3 >/dev/null 2>&1; then
+    _kb_py=python3
+elif command -v python >/dev/null 2>&1; then
+    _kb_py=python
+else
+    _kb_py=""
+fi
+if [ -n "$_kb_py" ]; then
+    _kb_stored=$("$_kb_py" -c "import json; print(json.load(open('.kanban.json',encoding='utf-8')).get('synced_board_sha256') or '')" 2>/dev/null)
+    _kb_current=$("$_kb_py" -c "import hashlib; print(hashlib.sha256(open('_kanban.md','rb').read()).hexdigest())" 2>/dev/null)
+    if [ -n "$_kb_stored" ] && [ "$_kb_stored" = "$_kb_current" ]; then
+        echo "✓ Kanban check passed"
+        exit 0
+    fi
+fi
+
 # Check if kanban has unsaved changes (modified more recently than state file)
 if [ "_kanban.md" -nt ".kanban.json" ]; then
     echo "⚠️  WARNING: Kanban has unsaved changes!"
