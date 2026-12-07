@@ -25,6 +25,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional, Tuple
 
@@ -34,6 +35,26 @@ _STATE_FILENAME = ".kanban.json"
 _KANBAN_FILENAME = "_kanban.md"
 _WINDOWS_FILE_ATTEMPTS = 5
 _WINDOWS_FILE_RETRY_DELAY_SECONDS = 0.05
+
+SCHEMA_VERSION = 1
+
+PROVENANCE_KEYS = frozenset({
+    "assigned_session",
+    "role",
+    "stage",
+    "model",
+    "updated_at",
+    "proposed_by",
+    "approved_by",
+    "rejected_by",
+})
+
+AUTHORIZED_REVIEWER_ROLES = frozenset({
+    "human",
+    "human_cli",
+    "human_principal",
+    "pm",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -387,23 +408,51 @@ def kanban_lock(workspace: str) -> Iterator[None]:
         os.close(fd)
 
 
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 Z format."""
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def is_unsynced_provenance_record(task: object) -> bool:
+    """Return True when a task dict holds local provenance prior to GitHub sync."""
+    if not isinstance(task, dict):
+        return False
+    if task.get("item_id") is not None or task.get("status") is not None:
+        return False
+    return bool(PROVENANCE_KEYS & task.keys())
+
+
 def read_state(workspace: str) -> dict:
     """Read .kanban.json if present; return default schema if absent.
 
     Schema matches sync_kanban.StateManager:
-        {"repo_node_id": None, "project_id": None, "board_key": None,
-         "tasks": {...}}
+        {"schema_version": 1, "repo_node_id": None, "project_id": None,
+         "board_key": <minted key or None>, "tasks": {...}}
     """
     path = state_path(workspace)
     if not os.path.exists(path):
         return {
+            "schema_version": SCHEMA_VERSION,
             "repo_node_id": None,
             "project_id": None,
-            "board_key": None,
+            "board_key": read_board_key(os.path.join(workspace, _KANBAN_FILENAME)),
             "tasks": {},
         }
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("top-level JSON value in .kanban.json is not an object")
+    tasks = data.get("tasks")
+    if tasks is None:
+        data["tasks"] = {}
+    elif not isinstance(tasks, dict):
+        raise ValueError("'tasks' in .kanban.json is not an object")
+    return data
 
 
 def write_state(workspace: str, state: dict) -> None:
@@ -413,6 +462,198 @@ def write_state(workspace: str, state: dict) -> None:
 
 def state_exists(workspace: str) -> bool:
     return os.path.exists(state_path(workspace))
+
+
+def _ensure_task_record(state: dict, title: str) -> dict:
+    """Return the mutable dict for `title` under `state["tasks"]`, preserving keys."""
+    tasks = state.setdefault("tasks", {})
+    existing = tasks.get(title)
+    if not isinstance(existing, dict):
+        existing = {}
+        tasks[title] = existing
+    return existing
+
+
+def record_task_assignment(
+    workspace: str,
+    title: str,
+    *,
+    session_id: Optional[str] = None,
+    role: Optional[str] = None,
+    stage: Optional[str] = None,
+    model: Optional[str] = None,
+    state: Optional[dict] = None,
+) -> None:
+    """Persist non-None assignment metadata on add_task / move_task.
+
+    Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
+    are None so legacy zero-metadata calls leave `.kanban.json` untouched.
+    Existing sync keys (`item_id`, `status`) are preserved untouched.
+    """
+    if all(v is None for v in (session_id, role, stage, model)):
+        return
+    if state is None:
+        state = read_state(workspace)
+    entry = _ensure_task_record(state, title)
+    if session_id is not None:
+        entry["assigned_session"] = session_id
+    if role is not None:
+        entry["role"] = role
+    if stage is not None:
+        entry["stage"] = stage
+    if model is not None:
+        entry["model"] = model
+    entry["updated_at"] = utc_now_iso()
+    write_state(workspace, state)
+
+
+def record_task_proposal(
+    workspace: str,
+    title: str,
+    *,
+    session_id: Optional[str] = None,
+    role: Optional[str] = None,
+    stage: Optional[str] = None,
+    model: Optional[str] = None,
+    state: Optional[dict] = None,
+) -> None:
+    """Persist `proposed_by` provenance on `propose_done`.
+
+    Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
+    are None so legacy zero-metadata calls leave `.kanban.json` untouched.
+    """
+    if all(v is None for v in (session_id, role, stage, model)):
+        return
+    now = utc_now_iso()
+    if state is None:
+        state = read_state(workspace)
+    entry = _ensure_task_record(state, title)
+    if stage is not None:
+        entry["stage"] = stage
+    entry["proposed_by"] = {
+        "session_id": session_id,
+        "role": role,
+        "model": model,
+        "at": now,
+    }
+    entry["updated_at"] = now
+    write_state(workspace, state)
+
+
+def record_task_approval(
+    workspace: str,
+    title: str,
+    *,
+    session_id: Optional[str] = None,
+    role: Optional[str] = None,
+    stage: Optional[str] = None,
+    model: Optional[str] = None,
+    state: Optional[dict] = None,
+) -> None:
+    """Persist `approved_by` provenance on `approve_done`.
+
+    Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
+    are None and the task carries no prior provenance record.
+    """
+    has_input = any(v is not None for v in (session_id, role, stage, model))
+    if not has_input:
+        if state is None:
+            if not state_exists(workspace):
+                return
+            state = read_state(workspace)
+        existing = state.get("tasks", {}).get(title)
+        if not isinstance(existing, dict) or not (PROVENANCE_KEYS & existing.keys()):
+            return
+    elif state is None:
+        state = read_state(workspace)
+
+    now = utc_now_iso()
+    entry = _ensure_task_record(state, title)
+    if stage is not None:
+        entry["stage"] = stage
+    approved_by = {
+        "session_id": session_id,
+        "role": role,
+        "at": now,
+    }
+    if model is not None:
+        approved_by["model"] = model
+    entry["approved_by"] = approved_by
+    entry["updated_at"] = now
+    write_state(workspace, state)
+
+
+def record_task_rejection(
+    workspace: str,
+    title: str,
+    reason: str,
+    *,
+    session_id: Optional[str] = None,
+    role: Optional[str] = None,
+    stage: Optional[str] = None,
+    model: Optional[str] = None,
+    state: Optional[dict] = None,
+) -> None:
+    """Persist `rejected_by` provenance on `reject_review`.
+
+    Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
+    are None and the task carries no prior provenance record.
+    """
+    has_input = any(v is not None for v in (session_id, role, stage, model))
+    if not has_input:
+        if state is None:
+            if not state_exists(workspace):
+                return
+            state = read_state(workspace)
+        existing = state.get("tasks", {}).get(title)
+        if not isinstance(existing, dict) or not (PROVENANCE_KEYS & existing.keys()):
+            return
+    elif state is None:
+        state = read_state(workspace)
+
+    now = utc_now_iso()
+    entry = _ensure_task_record(state, title)
+    if stage is not None:
+        entry["stage"] = stage
+    rejected_by = {
+        "session_id": session_id,
+        "role": role,
+        "reason": reason,
+        "at": now,
+    }
+    if model is not None:
+        rejected_by["model"] = model
+    entry["rejected_by"] = rejected_by
+    entry["updated_at"] = now
+    write_state(workspace, state)
+
+
+def read_all_task_provenance(workspace: str) -> dict:
+    """Return `{title: {provenance_fields...}}` from `.kanban.json` if present.
+
+    Sync-only fields (`item_id`, `status`) are excluded so `list_tasks(verbose=True)`
+    surfaces clean provenance metadata only for tasks that carry it.
+    """
+    if not state_exists(workspace):
+        return {}
+    try:
+        state = read_state(workspace)
+    except (OSError, ValueError):
+        return {}
+    tasks = state.get("tasks", {})
+    if not isinstance(tasks, dict):
+        return {}
+    result = {}
+    for title, record in tasks.items():
+        if not isinstance(record, dict):
+            continue
+        prov = {
+            k: v for k, v in record.items()
+            if k in PROVENANCE_KEYS and v is not None
+        }
+        if prov:
+            result[title] = prov
+    return result
 
 
 def upsert_task_placeholder(state: dict, title: str, status: str) -> None:

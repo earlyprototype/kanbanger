@@ -54,6 +54,8 @@ AI-completed work isn't durable until a human has looked at it. Without that che
 
 Rejection isn't a dead end either: `reject_review` opens a new `Rework: <title>` task at the top of TODO, so feedback becomes the next actionable task instead of a comment that gets lost.
 
+When callers pass optional `session_id`, `role`, `stage`, or `model` fields, Kanbanger records task provenance in `.kanban.json` under `.kanban.lock` and refuses worker self-approval (`approve_done` and `reject_review`) with `unauthorized_worker_approval`. Human operators can also approve, reject, or inspect the queue directly from a terminal with `kanbanger approve`, `kanbanger reject`, and `kanbanger list`.
+
 ## Quick start
 
 **Claude Code marketplace option:** Install [uv/uvx](https://docs.astral.sh/uv/getting-started/installation/)
@@ -222,6 +224,9 @@ sync CLI subprocess still loads `.env` and can override inherited values.
 | Command | Purpose |
 |---------|---------|
 | `kanbanger init` | Provision a project (board + `.mcp.json` + touchpoint) |
+| `kanbanger approve <title> [--project-dir DIR]` | Approve a REVIEW task to DONE from the terminal (`role="human_cli"`) |
+| `kanbanger reject <title> --reason <reason> [--project-dir DIR]` | Reject a REVIEW task and create `Rework: <title>` in TODO |
+| `kanbanger list [--column COL] [--verbose] [--project-dir DIR]` | List tasks from the terminal (filter by column or show provenance) |
 | `kanban-doctor` | Preflight / diagnose a project's install and sync config |
 | `kanban-doctor --local-only` | Assert a board is local-only (missing sync config skips, not fails) |
 | `kanban-sync _kanban.md --dry-run` | Print the local CREATE/UPDATE/ARCHIVE plan (no GitHub configuration or network access) |
@@ -248,6 +253,8 @@ Your AI assistant gets these **tools**:
 | `sync_to_github(dry_run?)` | Preview locally with `dry_run`; otherwise sync to GitHub |
 | `convert_task_to_issue(title)` | Permanently convert one tracked draft to an Issue in `GITHUB_REPO`. Use the exact title from `get_sync_status()`. Returns the Issue number and URL. |
 | `get_sync_status()` | Check sync state |
+
+`add_task`, `move_task`, `propose_done`, `approve_done`, and `reject_review` also accept optional `session_id`, `role`, `stage`, and `model` fields (all defaulting to `None`). When provided, provenance is persisted atomically in `.kanban.json` (`assigned_session`, `role`, `stage`, `model`, `updated_at`, `proposed_by`, `approved_by`, `rejected_by`) and surfaced by `list_tasks(verbose=True)`. Calls that omit these fields keep the standard board and sync behavior unchanged.
 
 These **resources** (always visible):
 

@@ -35,13 +35,13 @@ Don't silently create it — tell the user and ask. If they agree, call the
 
 | Tool | Use it to |
 |------|-----------|
-| `list_tasks(column?)` | Read the board (optionally filter to one column) |
-| `add_task(title, column, description?)` | Add a task |
-| `move_task(title, from_column, to_column)` | Move a task between columns |
+| `list_tasks(column?, verbose?)` | Read the board (optionally filter to one column or include descriptions and provenance) |
+| `add_task(title, column, description?, session_id?, role?, stage?, model?)` | Add a task with optional session and stage metadata |
+| `move_task(title, from_column, to_column, session_id?, role?, stage?, model?)` | Move a task between columns |
 | `delete_task(title, column)` | Remove a task |
-| `propose_done(title)` | Move an AI-completed task to REVIEW (see gate below) |
-| `approve_done(title)` | Approve a REVIEW task to DONE (human action) |
-| `reject_review(title, reason)` | Send a REVIEW task back with feedback |
+| `propose_done(title, session_id?, role?, stage?, model?)` | Move an AI-completed task to REVIEW (see gate below) |
+| `approve_done(title, session_id?, role?, stage?, model?)` | Approve a REVIEW task to DONE (human or PM reviewer only) |
+| `reject_review(title, reason, session_id?, role?, stage?, model?)` | Send a REVIEW task back with feedback (human or PM reviewer only) |
 | `sync_to_github(dry_run?)` | Push the board to its GitHub Project |
 | `convert_task_to_issue(title)` | Only on explicit request, permanently convert a tracked draft to an Issue. Use the exact title from `get_sync_status()`. |
 | `get_sync_status()` | Check sync state |
@@ -67,6 +67,22 @@ REVIEW is the AI/human handoff gate. When you finish a task:
 
 **Never move your own work straight to DONE.** This contract is enforced by the
 tools, not just convention.
+
+### Provenance and worker self-approval refusal
+
+`add_task`, `move_task`, `propose_done`, `approve_done`, and `reject_review`
+accept optional `session_id`, `role`, `stage`, and `model` parameters. When
+supplied, Kanbanger records task provenance in `.kanban.json` under the board
+lock and surfaces it in `list_tasks(verbose=True)`.
+
+Worker sessions cannot approve or reject work in REVIEW. If `role` is not an
+authorized reviewer role (`human`, `human_cli`, `human_principal`, `pm`), or if
+`session_id` matches the task's `assigned_session` or `proposed_by.session_id`,
+the server refuses `approve_done` and `reject_review` with
+`unauthorized_worker_approval` before modifying the board. Human operators can
+review from a terminal with `kanbanger approve "<title>"`,
+`kanbanger reject "<title>" --reason "<reason>"`, and
+`kanbanger list --column REVIEW --verbose`.
 
 ## Board format (for reference)
 

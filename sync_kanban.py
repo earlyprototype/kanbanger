@@ -20,6 +20,7 @@ from kanban_io import (
     atomic_write_bytes,
     atomic_write_json,
     extract_board_key,
+    is_unsynced_provenance_record,
     kanban_lock,
     parse_task_title_with_description,
     read_board_key,
@@ -101,7 +102,7 @@ def build_sync_plan(
 
     for title, to_status in local_flat.items():
         stored = state_tasks.get(title)
-        if stored is None:
+        if stored is None or not stored.get("item_id"):
             operations.append({
                 "action": "CREATE",
                 "title": title,
@@ -121,7 +122,7 @@ def build_sync_plan(
             summary["update"] += 1
 
     for title, stored in state_tasks.items():
-        if title not in local_flat:
+        if title not in local_flat and stored.get("item_id"):
             operations.append({
                 "action": "ARCHIVE",
                 "title": title,
@@ -298,11 +299,20 @@ class StateManager:
                     raise ValueError("'tasks' is missing or not an object")
                 if "pending_create" in loaded:
                     pending = loaded["pending_create"]
+                    existing_pending = (
+                        tasks.get(pending.get("title"))
+                        if isinstance(pending, dict)
+                        else None
+                    )
+                    already_bound = (
+                        isinstance(existing_pending, dict)
+                        and bool(existing_pending.get("item_id"))
+                    )
                     if not (
                         isinstance(pending, dict)
                         and isinstance(pending.get("title"), str)
                         and pending["title"]
-                        and pending["title"] not in tasks
+                        and not already_bound
                         and isinstance(pending.get("token"), str)
                         and re.fullmatch(r"[0-9a-f]{32}", pending["token"])
                         and isinstance(loaded.get("project_id"), str)
@@ -312,6 +322,8 @@ class StateManager:
                 for task in tasks.values():
                     if not isinstance(task, dict):
                         raise ValueError("every task record must be an object")
+                    if is_unsynced_provenance_record(task):
+                        continue
                     if not isinstance(task.get("item_id"), str) or not task["item_id"]:
                         raise ValueError(
                             "every task record must contain a non-empty string "
@@ -520,21 +532,32 @@ class StateManager:
         return self.state["tasks"].get(task_title, {}).get("status")
     
     def update_task(self, task_title: str, item_id: str, status: Optional[str]):
-        """Update or add a task in the state."""
-        self.state["tasks"][task_title] = {
-            "item_id": item_id,
-            "status": status
-        }
+        """Update or add a task in the state, preserving any provenance fields."""
+        existing = self.state["tasks"].get(task_title)
+        if isinstance(existing, dict):
+            existing["item_id"] = item_id
+            existing["status"] = status
+        else:
+            self.state["tasks"][task_title] = {
+                "item_id": item_id,
+                "status": status
+            }
     
     def remove_task(self, task_title: str):
         """Remove a task from the state."""
         if task_title in self.state["tasks"]:
             del self.state["tasks"][task_title]
+
+    def _has_synced_tasks(self) -> bool:
+        return any(
+            isinstance(task, dict) and bool(task.get("item_id"))
+            for task in self.state["tasks"].values()
+        )
     
     def verify_repository(self, repo_node_id: str) -> None:
         """Keep tracked item IDs bound to their original repository."""
         saved_id = self.state.get("repo_node_id")
-        if self.state["tasks"] and saved_id and saved_id != repo_node_id:
+        if self._has_synced_tasks() and saved_id and saved_id != repo_node_id:
             raise ConfigurationError(
                 "The configured repository differs from the one recorded in "
                 ".kanban.json. Use the repository that owns this sync state."
@@ -544,7 +567,7 @@ class StateManager:
         """Set the repository and project IDs."""
         self.verify_repository(repo_node_id)
         saved_project = self.state.get("project_id")
-        if self.state["tasks"] and saved_project and saved_project != project_id:
+        if self._has_synced_tasks() and saved_project and saved_project != project_id:
             raise ConfigurationError(
                 "Tracked items belong to a different Project. "
                 "Select the Project recorded in .kanban.json."
@@ -1000,7 +1023,7 @@ class Syncer:
                 f"in Project {project_id}. Reconcile {marker} before another CREATE."
             )
         item_id = matches[0]
-        if any(task["item_id"] == item_id for task in self.state.state["tasks"].values()):
+        if any(task.get("item_id") == item_id for task in self.state.state["tasks"].values()):
             raise ConfigurationError(
                 f"The card matching the pending create for {title!r} is already bound. "
                 f"Reconcile {marker} in Project {project_id} before another CREATE."

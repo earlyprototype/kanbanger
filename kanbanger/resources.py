@@ -195,7 +195,11 @@ def register_resources(server: FastMCP):
             with open(state_path, 'r', encoding='utf-8') as f:
                 state = json.load(f)
             
-            items = state.get("tasks", {})
+            items = {
+                title: item
+                for title, item in state.get("tasks", {}).items()
+                if isinstance(item, dict) and item.get("item_id")
+            }
             
             status = {
                 "synced": "pending_create" not in state,
