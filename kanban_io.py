@@ -418,6 +418,14 @@ def utc_now_iso() -> str:
     )
 
 
+def normalize_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Strip surrounding whitespace from `session_id`; treat blank strings as None."""
+    if session_id is None:
+        return None
+    stripped = session_id.strip()
+    return stripped if stripped else None
+
+
 def is_unsynced_provenance_record(task: object) -> bool:
     """Return True when a task dict holds local provenance prior to GitHub sync."""
     if not isinstance(task, dict):
@@ -455,9 +463,53 @@ def read_state(workspace: str) -> dict:
     return data
 
 
-def write_state(workspace: str, state: dict) -> None:
+def write_state(
+    workspace: str,
+    state: dict,
+    *,
+    mtime_ns: Optional[int] = None,
+) -> None:
     """Atomic-write state to .kanban.json under workspace."""
-    atomic_write_json(state_path(workspace), state)
+    atomic_write_json(state_path(workspace), state, mtime_ns=mtime_ns)
+
+
+def write_provenance_state(workspace: str, state: dict) -> None:
+    """Write `.kanban.json` for a local provenance update without masking sync staleness.
+
+    `StateManager.checkpoint_status()` and `git-hooks/pre-commit` compare
+    `_kanban.md`'s mtime against `.kanban.json`'s mtime to detect unsynced board
+    edits. Because provenance writes happen after `_kanban.md` is updated, a
+    fresh wall-clock mtime on `.kanban.json` would make an unsynced board edit
+    look already synced (`"current"` instead of `"stale"`). Preserve the prior
+    `.kanban.json` mtime (clamped strictly below `_kanban.md`'s mtime when both
+    fall inside the same filesystem timestamp tick).
+    """
+    s_path = state_path(workspace)
+    k_path = os.path.join(workspace, _KANBAN_FILENAME)
+
+    prev_state_mtime_ns: Optional[int] = None
+    try:
+        if os.path.exists(s_path):
+            prev_state_mtime_ns = os.stat(s_path).st_mtime_ns
+    except OSError:
+        prev_state_mtime_ns = None
+
+    board_mtime_ns: Optional[int] = None
+    try:
+        if os.path.exists(k_path):
+            board_mtime_ns = os.stat(k_path).st_mtime_ns
+    except OSError:
+        board_mtime_ns = None
+
+    target_mtime_ns: Optional[int] = prev_state_mtime_ns
+    if board_mtime_ns is not None:
+        # Subtract at least 1 ms (1_000_000 ns) so even coarse 100-ns NTFS
+        # rounding keeps `.kanban.json` strictly older than `_kanban.md`.
+        older_than_board = max(0, board_mtime_ns - 1_000_000)
+        if target_mtime_ns is None or target_mtime_ns >= board_mtime_ns:
+            target_mtime_ns = older_than_board
+
+    write_state(workspace, state, mtime_ns=target_mtime_ns)
 
 
 def state_exists(workspace: str) -> bool:
@@ -490,6 +542,7 @@ def record_task_assignment(
     are None so legacy zero-metadata calls leave `.kanban.json` untouched.
     Existing sync keys (`item_id`, `status`) are preserved untouched.
     """
+    session_id = normalize_session_id(session_id)
     if all(v is None for v in (session_id, role, stage, model)):
         return
     if state is None:
@@ -504,7 +557,7 @@ def record_task_assignment(
     if model is not None:
         entry["model"] = model
     entry["updated_at"] = utc_now_iso()
-    write_state(workspace, state)
+    write_provenance_state(workspace, state)
 
 
 def record_task_proposal(
@@ -522,6 +575,7 @@ def record_task_proposal(
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
     are None so legacy zero-metadata calls leave `.kanban.json` untouched.
     """
+    session_id = normalize_session_id(session_id)
     if all(v is None for v in (session_id, role, stage, model)):
         return
     now = utc_now_iso()
@@ -537,7 +591,7 @@ def record_task_proposal(
         "at": now,
     }
     entry["updated_at"] = now
-    write_state(workspace, state)
+    write_provenance_state(workspace, state)
 
 
 def record_task_approval(
@@ -555,6 +609,7 @@ def record_task_approval(
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
     are None and the task carries no prior provenance record.
     """
+    session_id = normalize_session_id(session_id)
     has_input = any(v is not None for v in (session_id, role, stage, model))
     if not has_input:
         if state is None:
@@ -580,7 +635,7 @@ def record_task_approval(
         approved_by["model"] = model
     entry["approved_by"] = approved_by
     entry["updated_at"] = now
-    write_state(workspace, state)
+    write_provenance_state(workspace, state)
 
 
 def record_task_rejection(
@@ -599,6 +654,7 @@ def record_task_rejection(
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
     are None and the task carries no prior provenance record.
     """
+    session_id = normalize_session_id(session_id)
     has_input = any(v is not None for v in (session_id, role, stage, model))
     if not has_input:
         if state is None:
@@ -625,7 +681,7 @@ def record_task_rejection(
         rejected_by["model"] = model
     entry["rejected_by"] = rejected_by
     entry["updated_at"] = now
-    write_state(workspace, state)
+    write_provenance_state(workspace, state)
 
 
 def read_all_task_provenance(workspace: str) -> dict:

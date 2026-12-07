@@ -29,6 +29,7 @@ from kanban_io import (
     atomic_write_text,
     discover_columns,
     kanban_lock,
+    normalize_session_id,
     parse_task_title_with_description as _parse_task_title_with_description,
     read_all_task_provenance,
     read_state,
@@ -37,7 +38,9 @@ from kanban_io import (
     record_task_proposal,
     record_task_rejection,
     state_exists,
-    write_state,
+    state_path,
+    unlink_with_retry,
+    write_provenance_state,
 )
 from .binding import resolve_workspace
 from .provision import provision_project, validate_install_mode
@@ -344,28 +347,32 @@ def _check_reviewer_session_locked(
     state: Optional[dict],
 ) -> Optional[str]:
     """Refuse worker self-approval when `session_id` matches task provenance."""
-    if session_id is None:
+    clean_sid = normalize_session_id(session_id)
+    if clean_sid is None:
         return None
     norm_role = role.strip().lower() if isinstance(role, str) else None
     if norm_role == "human_cli":
         return None
-    clean_sid = session_id.strip()
-    if not clean_sid or not isinstance(state, dict):
+    if not isinstance(state, dict):
         return None
 
     task_record = state.get("tasks", {}).get(title)
     if isinstance(task_record, dict):
-        assigned_sid = task_record.get("assigned_session")
+        assigned_sid = normalize_session_id(
+            task_record.get("assigned_session")
+            if isinstance(task_record.get("assigned_session"), str)
+            else None
+        )
         proposed_by = task_record.get("proposed_by")
-        proposed_sid = (
+        raw_proposed_sid = (
             proposed_by.get("session_id")
             if isinstance(proposed_by, dict)
             else None
         )
-        if (
-            (isinstance(assigned_sid, str) and assigned_sid == clean_sid)
-            or (isinstance(proposed_sid, str) and proposed_sid == clean_sid)
-        ):
+        proposed_sid = normalize_session_id(
+            raw_proposed_sid if isinstance(raw_proposed_sid, str) else None
+        )
+        if assigned_sid == clean_sid or proposed_sid == clean_sid:
             return _error(
                 ERROR_UNAUTHORIZED_WORKER_APPROVAL,
                 f"Session '{clean_sid}' cannot run {action} on its own task '{title}'. "
@@ -381,30 +388,37 @@ def _check_reviewer_session_locked(
 
     sessions = state.get("sessions")
     if isinstance(sessions, dict):
-        sess_record = sessions.get(clean_sid)
-        if isinstance(sess_record, dict):
-            sess_role = sess_record.get("role")
-            if (
-                isinstance(sess_role, str)
-                and sess_role.strip().lower() not in AUTHORIZED_REVIEWER_ROLES
-            ):
-                return _error(
-                    ERROR_UNAUTHORIZED_WORKER_APPROVAL,
-                    f"Session '{clean_sid}' is registered as worker role '{sess_role}' "
-                    f"and cannot run {action} on '{title}'.",
-                    title=title,
-                    action=action,
-                    session_id=session_id,
-                    registered_role=sess_role,
-                    allowed_roles=sorted(AUTHORIZED_REVIEWER_ROLES),
-                )
+        for sess_key, sess_record in sessions.items():
+            if not isinstance(sess_record, dict):
+                continue
+            key_match = isinstance(sess_key, str) and sess_key.strip() == clean_sid
+            rec_sid = sess_record.get("session_id")
+            val_match = isinstance(rec_sid, str) and rec_sid.strip() == clean_sid
+            if key_match or val_match:
+                sess_role = sess_record.get("role")
+                if (
+                    isinstance(sess_role, str)
+                    and sess_role.strip().lower() not in AUTHORIZED_REVIEWER_ROLES
+                ):
+                    return _error(
+                        ERROR_UNAUTHORIZED_WORKER_APPROVAL,
+                        f"Session '{clean_sid}' is registered as worker role '{sess_role}' "
+                        f"and cannot run {action} on '{title}'.",
+                        title=title,
+                        action=action,
+                        session_id=session_id,
+                        registered_role=sess_role,
+                        allowed_roles=sorted(AUTHORIZED_REVIEWER_ROLES),
+                    )
 
     for other_record in state.get("tasks", {}).values():
         if not isinstance(other_record, dict):
             continue
         other_role = other_record.get("role")
+        other_assigned = other_record.get("assigned_session")
         if (
-            other_record.get("assigned_session") == clean_sid
+            isinstance(other_assigned, str)
+            and other_assigned.strip() == clean_sid
             and isinstance(other_role, str)
             and other_role.strip().lower() not in AUTHORIZED_REVIEWER_ROLES
         ):
@@ -421,8 +435,10 @@ def _check_reviewer_session_locked(
         other_prop = other_record.get("proposed_by")
         if isinstance(other_prop, dict):
             prop_role = other_prop.get("role")
+            prop_sid = other_prop.get("session_id")
             if (
-                other_prop.get("session_id") == clean_sid
+                isinstance(prop_sid, str)
+                and prop_sid.strip() == clean_sid
                 and isinstance(prop_role, str)
                 and prop_role.strip().lower() not in AUTHORIZED_REVIEWER_ROLES
             ):
@@ -484,7 +500,10 @@ def _add_task(
             canonical_path=["propose_done", "approve_done"],
         )
 
-    has_meta = any(v is not None for v in (session_id, role, stage, model))
+    has_meta = any(
+        v is not None
+        for v in (normalize_session_id(session_id), role, stage, model)
+    )
 
     with kanban_lock(ws):
         try:
@@ -626,7 +645,10 @@ def _move_task(
         if refusal := _check_reviewer_role_prelock(title, "move_task", session_id, role):
             return refusal
 
-    has_meta = any(v is not None for v in (session_id, role, stage, model))
+    has_meta = any(
+        v is not None
+        for v in (normalize_session_id(session_id), role, stage, model)
+    )
     need_state_for_gate = (
         to_column == "DONE"
         and session_id is not None
@@ -824,20 +846,32 @@ def _delete_task(
             lines.pop(task_index)
 
         unsynced_state_to_clean = None
+        unlink_never_synced_sidecar = False
         if state_exists(ws):
             try:
                 candidate_state = read_state(ws)
                 existing_record = candidate_state.get("tasks", {}).get(title)
                 if isinstance(existing_record, dict) and not existing_record.get("item_id"):
                     del candidate_state["tasks"][title]
-                    unsynced_state_to_clean = candidate_state
+                    if (
+                        not candidate_state["tasks"]
+                        and candidate_state.get("repo_node_id") is None
+                        and candidate_state.get("project_id") is None
+                        and "pending_create" not in candidate_state
+                        and not candidate_state.get("sessions")
+                    ):
+                        unlink_never_synced_sidecar = True
+                    else:
+                        unsynced_state_to_clean = candidate_state
             except (OSError, ValueError):
                 unsynced_state_to_clean = None
 
         try:
             atomic_write_text(kanban_path, '\n'.join(lines))
-            if unsynced_state_to_clean is not None:
-                write_state(ws, unsynced_state_to_clean)
+            if unlink_never_synced_sidecar:
+                unlink_with_retry(Path(state_path(ws)))
+            elif unsynced_state_to_clean is not None:
+                write_provenance_state(ws, unsynced_state_to_clean)
         except Exception as e:
             return _error(
                 ERROR_WRITE_FAILED,
@@ -935,7 +969,10 @@ def _propose_done(
             kanban_path=kanban_path,
         )
 
-    has_meta = any(v is not None for v in (session_id, role, stage, model))
+    has_meta = any(
+        v is not None
+        for v in (normalize_session_id(session_id), role, stage, model)
+    )
 
     with kanban_lock(ws):
         try:
@@ -1024,7 +1061,10 @@ def _approve_done(
     if refusal := _check_reviewer_role_prelock(title, "approve_done", session_id, role):
         return refusal
 
-    has_meta = any(v is not None for v in (session_id, role, stage, model))
+    has_meta = any(
+        v is not None
+        for v in (normalize_session_id(session_id), role, stage, model)
+    )
 
     with kanban_lock(ws):
         try:
@@ -1131,7 +1171,10 @@ def _reject_review(
             title=title,
         )
 
-    has_meta = any(v is not None for v in (session_id, role, stage, model))
+    has_meta = any(
+        v is not None
+        for v in (normalize_session_id(session_id), role, stage, model)
+    )
 
     with kanban_lock(ws):
         try:

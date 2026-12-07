@@ -425,6 +425,22 @@ class StateManager:
                     f"Pending create. Run kanban-sync {self.kanban_file} "
                     "to reconcile it before committing."
                 )
+            tasks = state.get("tasks")
+            if (
+                state.get("repo_node_id") is None
+                and state.get("project_id") is None
+                and isinstance(tasks, dict)
+                and tasks
+                and not any(
+                    isinstance(task, dict) and bool(task.get("item_id"))
+                    for task in tasks.values()
+                )
+                and any(
+                    is_unsynced_provenance_record(task)
+                    for task in tasks.values()
+                )
+            ):
+                return "missing"
             return "stale" if self.kanban_file.stat().st_mtime_ns > mtime else "current"
         except (OSError, ValueError) as exc:
             raise ConfigurationError(f"Cannot check kanban sync state: {exc}") from exc

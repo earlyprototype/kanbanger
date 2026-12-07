@@ -667,3 +667,92 @@ def test_cross_worker_and_registered_session_refusal_plus_unsynced_delete_cleanu
     assert "Worker A task" not in after_delete["tasks"]
     assert "Worker B task" in after_delete["tasks"]
 
+
+def test_whitespace_padded_session_id_is_normalized_and_cannot_bypass_refusal(
+    registered_tools, kanban_workspace: Path
+):
+    # Whitespace-only session_id with no other metadata is treated as None (no sidecar write).
+    registered_tools["add_task"]("Blank sid task", "TODO", session_id="   \t ")
+    assert not (kanban_workspace / ".kanban.json").exists()
+
+    # Padded session_id on write + padded or stripped session_id on approve/reject/move.
+    registered_tools["add_task"]("WS Task", "DOING", session_id="  s_ws  ", role="worker")
+    registered_tools["propose_done"]("WS Task", session_id="\ts_ws\n", role="worker")
+
+    state_path = kanban_workspace / ".kanban.json"
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["tasks"]["WS Task"]["assigned_session"] == "s_ws"
+    assert saved["tasks"]["WS Task"]["proposed_by"]["session_id"] == "s_ws"
+
+    for probe_sid in (" s_ws ", "s_ws", "\ts_ws "):
+        res_a = json.loads(registered_tools["approve_done"]("WS Task", session_id=probe_sid))
+        assert res_a["success"] is False
+        assert res_a["error_code"] == "unauthorized_worker_approval"
+
+        res_r = json.loads(
+            registered_tools["reject_review"]("WS Task", reason="pad", session_id=probe_sid)
+        )
+        assert res_r["success"] is False
+        assert res_r["error_code"] == "unauthorized_worker_approval"
+
+        res_m = json.loads(
+            registered_tools["move_task"]("WS Task", "REVIEW", "DONE", session_id=probe_sid)
+        )
+        assert res_m["success"] is False
+        assert res_m["error_code"] == "unauthorized_worker_approval"
+
+    # Externally written unstripped IDs in .kanban.json are also caught on read.
+    saved["tasks"]["WS Task"]["assigned_session"] = "  ext_assign  "
+    saved["tasks"]["WS Task"]["proposed_by"]["session_id"] = "  ext_prop  "
+    saved["sessions"] = {"  ext_sess  ": {"session_id": "  ext_sess  ", "role": "worker"}}
+    state_path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+
+    for ext_sid in ("ext_assign", " ext_assign ", "ext_prop", " ext_sess ", "ext_sess"):
+        denied = json.loads(registered_tools["approve_done"]("WS Task", session_id=ext_sid))
+        assert denied["success"] is False
+        assert denied["error_code"] == "unauthorized_worker_approval"
+
+
+def test_provenance_writes_preserve_checkpoint_status_for_never_synced_and_synced_boards(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sm = StateManager(str(board_path))
+
+    # 1. Never-synced board: local provenance writes must report checkpoint_status == "missing".
+    registered_tools["add_task"]("Unsynced 1", "DOING", session_id="w-1", role="worker")
+    assert sm.checkpoint_status() == "missing"
+
+    registered_tools["propose_done"]("Unsynced 1", session_id="w-1", role="worker")
+    assert sm.checkpoint_status() == "missing"
+
+    assert cli.main(["approve", "Unsynced 1", "--project-dir", str(kanban_workspace)]) == 0
+    assert sm.checkpoint_status() == "missing"
+
+    # Deleting the only unsynced provenance task on a never-synced board removes .kanban.json.
+    registered_tools["delete_task"]("Unsynced 1", "DONE")
+    assert not (kanban_workspace / ".kanban.json").exists()
+
+    # 2. Previously-synced board: right after sync save, checkpoint_status is "current".
+    registered_tools["add_task"]("Synced 1", "DOING", session_id="w-2", role="worker")
+    sm.load()
+    sm.set_project_info("R_repo", "PVT_proj")
+    sm.update_task("Synced 1", "PVTI_1", "InProgress")
+    sm.save()
+    assert sm.checkpoint_status() == "current"
+
+    # Subsequent local provenance mutations must mark checkpoint_status "stale", never "current".
+    registered_tools["propose_done"]("Synced 1", session_id="w-2", role="worker")
+    assert sm.checkpoint_status() == "stale"
+
+    # Re-sync brings it back to "current".
+    sm.load()
+    sm.update_task("Synced 1", "PVTI_1", "Review")
+    sm.save()
+    assert sm.checkpoint_status() == "current"
+
+    # Human CLI approval updates both _kanban.md and .kanban.json without masking staleness.
+    assert cli.main(["approve", "Synced 1", "--project-dir", str(kanban_workspace)]) == 0
+    assert sm.checkpoint_status() == "stale"
+
+
