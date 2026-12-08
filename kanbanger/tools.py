@@ -26,8 +26,10 @@ from kanban_doctor import render_report, run_doctor
 from kanban_io import (
     AUTHORIZED_REVIEWER_ROLES,
     PROVENANCE_KEYS,
+    atomic_write_bytes,
     atomic_write_text,
     discover_columns,
+    extract_full_task_text,
     kanban_lock,
     normalize_session_id,
     parse_task_title_with_description as _parse_task_title_with_description,
@@ -37,6 +39,7 @@ from kanban_io import (
     record_task_assignment,
     record_task_proposal,
     record_task_rejection,
+    resolve_task_state_key,
     state_exists,
     state_path,
     unlink_with_retry,
@@ -50,6 +53,7 @@ from .provision import provision_project, validate_install_mode
 # at the start of a stored title would let a malicious or careless
 # add_task call create or shadow board structure.
 _TASK_LINE_PREFIX_RE = re.compile(r"^\*\s+\[")
+_LEADING_CHECKBOX_RE = re.compile(r"^(\s*[\*\-]\s+)\[[ xX]\]")
 TITLE_MAX_LEN = 500
 
 # E2: stable snake_case error codes for structured MCP tool error
@@ -339,12 +343,71 @@ def _check_reviewer_role_prelock(
     return None
 
 
+def _set_task_checkbox(line: str, checked: bool) -> str:
+    """Update only the leading markdown checkbox on a task line."""
+    box = "[x]" if checked else "[ ]"
+    return _LEADING_CHECKBOX_RE.sub(rf"\1{box}", line, count=1)
+
+
+def _read_board_snapshot(kanban_path: str) -> Tuple[str, bytes, int]:
+    """Read `_kanban.md` under lock and capture raw bytes and mtime for rollback."""
+    with open(kanban_path, "rb") as f:
+        raw = f.read()
+        mtime_ns = os.fstat(f.fileno()).st_mtime_ns
+    text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return text, raw, mtime_ns
+
+
+def _write_board_and_sidecar(
+    kanban_path: str,
+    new_content: str,
+    original_bytes: bytes,
+    original_mtime_ns: int,
+    sidecar_fn=None,
+) -> Optional[str]:
+    """Write `_kanban.md` and optional sidecar under lock; restore board on sidecar failure."""
+    try:
+        atomic_write_text(kanban_path, new_content)
+    except Exception as e:
+        return _error(
+            ERROR_WRITE_FAILED,
+            f"Error writing kanban board: {str(e)}",
+        )
+    if sidecar_fn is None:
+        return None
+    try:
+        sidecar_fn()
+    except Exception as e:
+        try:
+            atomic_write_bytes(
+                Path(kanban_path),
+                original_bytes,
+                mtime_ns=original_mtime_ns,
+            )
+        except Exception as rollback_err:
+            return _error(
+                ERROR_WRITE_FAILED,
+                f"Error writing kanban state: {e}; "
+                f"rollback of _kanban.md also failed: {rollback_err}",
+                board_rolled_back=False,
+                rollback_error=str(rollback_err),
+            )
+        return _error(
+            ERROR_WRITE_FAILED,
+            f"Error writing kanban state (board changes rolled back): {e}",
+            board_rolled_back=True,
+        )
+    return None
+
+
 def _check_reviewer_session_locked(
     title: str,
     action: str,
     session_id: Optional[str],
     role: Optional[str],
     state: Optional[dict],
+    *,
+    full_title: Optional[str] = None,
 ) -> Optional[str]:
     """Refuse worker self-approval when `session_id` matches task provenance."""
     clean_sid = normalize_session_id(session_id)
@@ -356,7 +419,23 @@ def _check_reviewer_session_locked(
     if not isinstance(state, dict):
         return None
 
-    task_record = state.get("tasks", {}).get(title)
+    canonical_title = title.strip()
+    tasks = state.get("tasks", {})
+    if not isinstance(tasks, dict):
+        tasks = {}
+
+    state_key = resolve_task_state_key(state, canonical_title, full_title=full_title)
+    task_record = tasks.get(state_key)
+    if not isinstance(task_record, dict):
+        for raw_key, candidate in tasks.items():
+            if (
+                isinstance(raw_key, str)
+                and isinstance(candidate, dict)
+                and raw_key.strip() == canonical_title
+            ):
+                task_record = candidate
+                break
+
     if isinstance(task_record, dict):
         assigned_sid = normalize_session_id(
             task_record.get("assigned_session")
@@ -375,10 +454,10 @@ def _check_reviewer_session_locked(
         if assigned_sid == clean_sid or proposed_sid == clean_sid:
             return _error(
                 ERROR_UNAUTHORIZED_WORKER_APPROVAL,
-                f"Session '{clean_sid}' cannot run {action} on its own task '{title}'. "
+                f"Session '{clean_sid}' cannot run {action} on its own task '{canonical_title}'. "
                 "Worker sessions cannot approve or reject work they executed or proposed. "
                 "Use `kanbanger approve` or `kanbanger reject` from a terminal.",
-                title=title,
+                title=canonical_title,
                 action=action,
                 session_id=session_id,
                 role=role,
@@ -403,15 +482,15 @@ def _check_reviewer_session_locked(
                     return _error(
                         ERROR_UNAUTHORIZED_WORKER_APPROVAL,
                         f"Session '{clean_sid}' is registered as worker role '{sess_role}' "
-                        f"and cannot run {action} on '{title}'.",
-                        title=title,
+                        f"and cannot run {action} on '{canonical_title}'.",
+                        title=canonical_title,
                         action=action,
                         session_id=session_id,
                         registered_role=sess_role,
                         allowed_roles=sorted(AUTHORIZED_REVIEWER_ROLES),
                     )
 
-    for other_record in state.get("tasks", {}).values():
+    for other_record in tasks.values():
         if not isinstance(other_record, dict):
             continue
         other_role = other_record.get("role")
@@ -425,8 +504,8 @@ def _check_reviewer_session_locked(
             return _error(
                 ERROR_UNAUTHORIZED_WORKER_APPROVAL,
                 f"Session '{clean_sid}' is recorded with worker role '{other_role}' "
-                f"and cannot run {action} on '{title}'.",
-                title=title,
+                f"and cannot run {action} on '{canonical_title}'.",
+                title=canonical_title,
                 action=action,
                 session_id=session_id,
                 registered_role=other_role,
@@ -445,8 +524,8 @@ def _check_reviewer_session_locked(
                 return _error(
                     ERROR_UNAUTHORIZED_WORKER_APPROVAL,
                     f"Session '{clean_sid}' is recorded with worker role '{prop_role}' "
-                    f"and cannot run {action} on '{title}'.",
-                    title=title,
+                    f"and cannot run {action} on '{canonical_title}'.",
+                    title=canonical_title,
                     action=action,
                     session_id=session_id,
                     registered_role=prop_role,
@@ -488,6 +567,10 @@ def _add_task(
     ok, err = validate_task_title(title)
     if not ok:
         return _error(ERROR_INVALID_TITLE, err)
+    title = title.strip()
+    ok, err = validate_task_title(title)
+    if not ok:
+        return _error(ERROR_INVALID_TITLE, err)
 
     if column == "DONE":
         return _error(
@@ -507,8 +590,7 @@ def _add_task(
 
     with kanban_lock(ws):
         try:
-            with open(kanban_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            content, original_bytes, original_mtime_ns = _read_board_snapshot(kanban_path)
         except Exception as e:
             return _error(
                 ERROR_READ_FAILED,
@@ -536,6 +618,7 @@ def _add_task(
         task_line = f"*   [ ] {title}"
         if description:
             task_line += f" - {description}"
+        full_title = extract_full_task_text(task_line)
 
         lines = content.split('\n')
         col_start_idx = next(
@@ -561,23 +644,27 @@ def _add_task(
         new_section = [""] + existing_tasks + [""]
         lines = lines[:col_start_idx + 1] + new_section + lines[col_end_idx:]
 
-        try:
-            atomic_write_text(kanban_path, '\n'.join(lines))
-            if has_meta:
-                record_task_assignment(
-                    ws,
-                    title,
-                    session_id=session_id,
-                    role=role,
-                    stage=stage,
-                    model=model,
-                    state=state,
-                )
-        except Exception as e:
-            return _error(
-                ERROR_WRITE_FAILED,
-                f"Error writing kanban board: {str(e)}",
+        sidecar_fn = None
+        if has_meta:
+            state_key = resolve_task_state_key(state, title, full_title=full_title)
+            sidecar_fn = lambda: record_task_assignment(
+                ws,
+                state_key,
+                session_id=session_id,
+                role=role,
+                stage=stage,
+                model=model,
+                state=state,
             )
+
+        if err_resp := _write_board_and_sidecar(
+            kanban_path,
+            '\n'.join(lines),
+            original_bytes,
+            original_mtime_ns,
+            sidecar_fn=sidecar_fn,
+        ):
+            return err_resp
 
     return f"Successfully added task '{title}' to {column}"
 
@@ -593,6 +680,8 @@ def _move_task(
     *,
     workspace: Optional[str] = None,
 ) -> str:
+    if isinstance(title, str):
+        title = title.strip()
     ws, kanban_path = _resolve_target_workspace(workspace)
 
     if not os.path.exists(kanban_path):
@@ -645,21 +734,21 @@ def _move_task(
         if refusal := _check_reviewer_role_prelock(title, "move_task", session_id, role):
             return refusal
 
+    clean_sid = normalize_session_id(session_id)
     has_meta = any(
         v is not None
-        for v in (normalize_session_id(session_id), role, stage, model)
+        for v in (clean_sid, role, stage, model)
     )
     need_state_for_gate = (
         to_column == "DONE"
-        and session_id is not None
+        and clean_sid is not None
         and (role is None or role.strip().lower() != "human_cli")
         and state_exists(ws)
     )
 
     with kanban_lock(ws):
         try:
-            with open(kanban_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            content, original_bytes, original_mtime_ns = _read_board_snapshot(kanban_path)
         except Exception as e:
             return _error(
                 ERROR_READ_FAILED,
@@ -675,12 +764,6 @@ def _move_task(
                     ERROR_READ_FAILED,
                     f"Error reading kanban state: {str(e)}",
                 )
-
-        if to_column == "DONE":
-            if refusal := _check_reviewer_session_locked(
-                title, "move_task", session_id, role, state
-            ):
-                return refusal
 
         lines = content.split('\n')
 
@@ -706,6 +789,14 @@ def _move_task(
                         task_index = i
                         break
 
+        full_title = extract_full_task_text(task_line) if task_line is not None else None
+
+        if to_column == "DONE":
+            if refusal := _check_reviewer_session_locked(
+                title, "move_task", session_id, role, state, full_title=full_title
+            ):
+                return refusal
+
         if task_line is None:
             suggestions = difflib.get_close_matches(title, seen_titles, n=3, cutoff=0.6)
             if suggestions:
@@ -727,35 +818,54 @@ def _move_task(
                 available_titles=seen_titles,
             )
 
-        lines.pop(task_index)
+        if not any(line.strip() == f"## {to_column}" for line in lines):
+            return _error(
+                ERROR_COLUMN_NOT_IN_BOARD,
+                f"Column '{to_column}' not found in kanban board",
+                title=title,
+                column=to_column,
+            )
 
-        if to_column == "DONE":
-            task_line = task_line.replace("[ ]", "[x]")
-        else:
-            task_line = task_line.replace("[x]", "[ ]")
+        lines.pop(task_index)
+        task_line = _set_task_checkbox(task_line, checked=(to_column == "DONE"))
 
         for i, line in enumerate(lines):
             if line.strip() == f"## {to_column}":
                 lines.insert(i + 1, task_line)
                 break
 
-        try:
-            atomic_write_text(kanban_path, '\n'.join(lines))
-            if has_meta:
-                record_task_assignment(
+        sidecar_fn = None
+        if has_meta:
+            state_key = resolve_task_state_key(state, title, full_title=full_title)
+            if to_column == "DONE":
+                sidecar_fn = lambda: record_task_approval(
                     ws,
-                    title,
+                    state_key,
                     session_id=session_id,
                     role=role,
                     stage=stage,
                     model=model,
                     state=state,
                 )
-        except Exception as e:
-            return _error(
-                ERROR_WRITE_FAILED,
-                f"Error writing kanban board: {str(e)}",
-            )
+            else:
+                sidecar_fn = lambda: record_task_assignment(
+                    ws,
+                    state_key,
+                    session_id=session_id,
+                    role=role,
+                    stage=stage,
+                    model=model,
+                    state=state,
+                )
+
+        if err_resp := _write_board_and_sidecar(
+            kanban_path,
+            '\n'.join(lines),
+            original_bytes,
+            original_mtime_ns,
+            sidecar_fn=sidecar_fn,
+        ):
+            return err_resp
 
     return f"Successfully moved '{title}' from {from_column} to {to_column}"
 
@@ -766,6 +876,8 @@ def _delete_task(
     *,
     workspace: Optional[str] = None,
 ) -> str:
+    if isinstance(title, str):
+        title = title.strip()
     ws, kanban_path = _resolve_target_workspace(workspace)
 
     if not os.path.exists(kanban_path):
@@ -786,8 +898,7 @@ def _delete_task(
 
     with kanban_lock(ws):
         try:
-            with open(kanban_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            content, original_bytes, original_mtime_ns = _read_board_snapshot(kanban_path)
         except Exception as e:
             return _error(
                 ERROR_READ_FAILED,
@@ -797,6 +908,7 @@ def _delete_task(
         lines = content.split('\n')
 
         task_index = None
+        deleted_line = None
         in_column = False
         seen_titles: list = []
 
@@ -814,6 +926,7 @@ def _delete_task(
                     seen_titles.append(parsed)
                     if parsed == title:
                         task_index = i
+                        deleted_line = line
                         break
 
         if task_index is None:
@@ -837,6 +950,7 @@ def _delete_task(
                 available_titles=seen_titles,
             )
 
+        full_title = extract_full_task_text(deleted_line) if deleted_line is not None else None
         lines.pop(task_index)
         while (
             0 < task_index < len(lines)
@@ -850,9 +964,12 @@ def _delete_task(
         if state_exists(ws):
             try:
                 candidate_state = read_state(ws)
-                existing_record = candidate_state.get("tasks", {}).get(title)
+                state_key = resolve_task_state_key(
+                    candidate_state, title, full_title=full_title
+                )
+                existing_record = candidate_state.get("tasks", {}).get(state_key)
                 if isinstance(existing_record, dict) and not existing_record.get("item_id"):
-                    del candidate_state["tasks"][title]
+                    del candidate_state["tasks"][state_key]
                     if (
                         not candidate_state["tasks"]
                         and candidate_state.get("repo_node_id") is None
@@ -866,17 +983,20 @@ def _delete_task(
             except (OSError, ValueError):
                 unsynced_state_to_clean = None
 
-        try:
-            atomic_write_text(kanban_path, '\n'.join(lines))
-            if unlink_never_synced_sidecar:
-                unlink_with_retry(Path(state_path(ws)))
-            elif unsynced_state_to_clean is not None:
-                write_provenance_state(ws, unsynced_state_to_clean)
-        except Exception as e:
-            return _error(
-                ERROR_WRITE_FAILED,
-                f"Error writing kanban board: {str(e)}",
-            )
+        sidecar_fn = None
+        if unlink_never_synced_sidecar:
+            sidecar_fn = lambda: unlink_with_retry(Path(state_path(ws)))
+        elif unsynced_state_to_clean is not None:
+            sidecar_fn = lambda: write_provenance_state(ws, unsynced_state_to_clean)
+
+        if err_resp := _write_board_and_sidecar(
+            kanban_path,
+            '\n'.join(lines),
+            original_bytes,
+            original_mtime_ns,
+            sidecar_fn=sidecar_fn,
+        ):
+            return err_resp
 
     return f"Successfully deleted task '{title}' from {column}"
 
@@ -896,16 +1016,27 @@ def _list_tasks(
             kanban_path=kanban_path,
         )
 
-    try:
-        with open(kanban_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-    except Exception as e:
-        return _error(
-            ERROR_READ_FAILED,
-            f"Error reading kanban board: {str(e)}",
-        )
-
-    provenance_by_title = read_all_task_provenance(ws) if verbose else {}
+    if verbose:
+        with kanban_lock(ws):
+            try:
+                with open(kanban_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+            except Exception as e:
+                return _error(
+                    ERROR_READ_FAILED,
+                    f"Error reading kanban board: {str(e)}",
+                )
+            provenance_by_title = read_all_task_provenance(ws)
+    else:
+        try:
+            with open(kanban_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+        except Exception as e:
+            return _error(
+                ERROR_READ_FAILED,
+                f"Error reading kanban board: {str(e)}",
+            )
+        provenance_by_title = {}
 
     lines = content.split('\n')
     tasks: dict = {}
@@ -932,7 +1063,12 @@ def _list_tasks(
                 seen_per_column[current_column].add(title)
                 if verbose:
                     item_dict = {"title": title, "description": description}
-                    task_prov = provenance_by_title.get(title)
+                    full_text = extract_full_task_text(line)
+                    task_prov = (
+                        provenance_by_title.get(full_text)
+                        if full_text and full_text in provenance_by_title
+                        else provenance_by_title.get(title)
+                    )
                     if task_prov:
                         item_dict.update(task_prov)
                     tasks[current_column].append(item_dict)
@@ -961,6 +1097,8 @@ def _propose_done(
     *,
     workspace: Optional[str] = None,
 ) -> str:
+    if isinstance(title, str):
+        title = title.strip()
     ws, kanban_path = _resolve_target_workspace(workspace)
     if not os.path.exists(kanban_path):
         return _error(
@@ -976,8 +1114,7 @@ def _propose_done(
 
     with kanban_lock(ws):
         try:
-            with open(kanban_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            content, original_bytes, original_mtime_ns = _read_board_snapshot(kanban_path)
         except Exception as e:
             return _error(
                 ERROR_READ_FAILED,
@@ -1013,29 +1150,42 @@ def _propose_done(
                 expected_column="DOING",
             )
 
+        if not any(line.strip() == "## REVIEW" for line in lines):
+            return _error(
+                ERROR_COLUMN_NOT_IN_BOARD,
+                "Column 'REVIEW' not found in kanban board",
+                title=title,
+                column="REVIEW",
+            )
+
+        full_title = extract_full_task_text(found_line)
         lines.pop(found_index)
         for i, line in enumerate(lines):
             if line.strip() == "## REVIEW":
                 lines.insert(i + 1, found_line)
                 break
 
-        try:
-            atomic_write_text(kanban_path, '\n'.join(lines))
-            if has_meta:
-                record_task_proposal(
-                    ws,
-                    title,
-                    session_id=session_id,
-                    role=role,
-                    stage=stage,
-                    model=model,
-                    state=state,
-                )
-        except Exception as e:
-            return _error(
-                ERROR_WRITE_FAILED,
-                f"Error writing kanban board: {str(e)}",
+        sidecar_fn = None
+        if has_meta:
+            state_key = resolve_task_state_key(state, title, full_title=full_title)
+            sidecar_fn = lambda: record_task_proposal(
+                ws,
+                state_key,
+                session_id=session_id,
+                role=role,
+                stage=stage,
+                model=model,
+                state=state,
             )
+
+        if err_resp := _write_board_and_sidecar(
+            kanban_path,
+            '\n'.join(lines),
+            original_bytes,
+            original_mtime_ns,
+            sidecar_fn=sidecar_fn,
+        ):
+            return err_resp
 
     return _ok(task={"title": title, "from_column": "DOING",
                      "to_column": "REVIEW"})
@@ -1050,6 +1200,8 @@ def _approve_done(
     *,
     workspace: Optional[str] = None,
 ) -> str:
+    if isinstance(title, str):
+        title = title.strip()
     ws, kanban_path = _resolve_target_workspace(workspace)
     if not os.path.exists(kanban_path):
         return _error(
@@ -1061,15 +1213,20 @@ def _approve_done(
     if refusal := _check_reviewer_role_prelock(title, "approve_done", session_id, role):
         return refusal
 
+    clean_sid = normalize_session_id(session_id)
     has_meta = any(
         v is not None
-        for v in (normalize_session_id(session_id), role, stage, model)
+        for v in (clean_sid, role, stage, model)
+    )
+    need_state_for_gate = (
+        clean_sid is not None
+        and (role is None or role.strip().lower() != "human_cli")
+        and state_exists(ws)
     )
 
     with kanban_lock(ws):
         try:
-            with open(kanban_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            content, original_bytes, original_mtime_ns = _read_board_snapshot(kanban_path)
         except Exception as e:
             return _error(
                 ERROR_READ_FAILED,
@@ -1077,24 +1234,23 @@ def _approve_done(
             )
 
         state = None
-        if has_meta or state_exists(ws):
+        if has_meta or need_state_for_gate:
             try:
                 state = read_state(ws)
             except Exception as e:
-                if has_meta or session_id is not None:
-                    return _error(
-                        ERROR_READ_FAILED,
-                        f"Error reading kanban state: {str(e)}",
-                    )
-                state = None
-
-        if refusal := _check_reviewer_session_locked(
-            title, "approve_done", session_id, role, state
-        ):
-            return refusal
+                return _error(
+                    ERROR_READ_FAILED,
+                    f"Error reading kanban state: {str(e)}",
+                )
 
         lines = content.split('\n')
         found_in_column, found_index, found_line = _find_task_column(lines, title)
+        full_title = extract_full_task_text(found_line) if found_line is not None else None
+
+        if refusal := _check_reviewer_session_locked(
+            title, "approve_done", session_id, role, state, full_title=full_title
+        ):
+            return refusal
 
         if found_in_column is None:
             return _error(
@@ -1112,30 +1268,42 @@ def _approve_done(
                 expected_column="REVIEW",
             )
 
+        if not any(line.strip() == "## DONE" for line in lines):
+            return _error(
+                ERROR_COLUMN_NOT_IN_BOARD,
+                "Column 'DONE' not found in kanban board",
+                title=title,
+                column="DONE",
+            )
+
         lines.pop(found_index)
-        done_line = found_line.replace("[ ]", "[x]")
+        done_line = _set_task_checkbox(found_line, checked=True)
         for i, line in enumerate(lines):
             if line.strip() == "## DONE":
                 lines.insert(i + 1, done_line)
                 break
 
-        try:
-            atomic_write_text(kanban_path, '\n'.join(lines))
-            if has_meta or state is not None:
-                record_task_approval(
-                    ws,
-                    title,
-                    session_id=session_id,
-                    role=role,
-                    stage=stage,
-                    model=model,
-                    state=state,
-                )
-        except Exception as e:
-            return _error(
-                ERROR_WRITE_FAILED,
-                f"Error writing kanban board: {str(e)}",
+        sidecar_fn = None
+        if has_meta:
+            state_key = resolve_task_state_key(state, title, full_title=full_title)
+            sidecar_fn = lambda: record_task_approval(
+                ws,
+                state_key,
+                session_id=session_id,
+                role=role,
+                stage=stage,
+                model=model,
+                state=state,
             )
+
+        if err_resp := _write_board_and_sidecar(
+            kanban_path,
+            '\n'.join(lines),
+            original_bytes,
+            original_mtime_ns,
+            sidecar_fn=sidecar_fn,
+        ):
+            return err_resp
 
     return _ok(task={"title": title, "from_column": "REVIEW",
                      "to_column": "DONE"})
@@ -1151,6 +1319,8 @@ def _reject_review(
     *,
     workspace: Optional[str] = None,
 ) -> str:
+    if isinstance(title, str):
+        title = title.strip()
     ws, kanban_path = _resolve_target_workspace(workspace)
     if not os.path.exists(kanban_path):
         return _error(
@@ -1171,15 +1341,20 @@ def _reject_review(
             title=title,
         )
 
+    clean_sid = normalize_session_id(session_id)
     has_meta = any(
         v is not None
-        for v in (normalize_session_id(session_id), role, stage, model)
+        for v in (clean_sid, role, stage, model)
+    )
+    need_state_for_gate = (
+        clean_sid is not None
+        and (role is None or role.strip().lower() != "human_cli")
+        and state_exists(ws)
     )
 
     with kanban_lock(ws):
         try:
-            with open(kanban_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            content, original_bytes, original_mtime_ns = _read_board_snapshot(kanban_path)
         except Exception as e:
             return _error(
                 ERROR_READ_FAILED,
@@ -1187,24 +1362,23 @@ def _reject_review(
             )
 
         state = None
-        if has_meta or state_exists(ws):
+        if has_meta or need_state_for_gate:
             try:
                 state = read_state(ws)
             except Exception as e:
-                if has_meta or session_id is not None:
-                    return _error(
-                        ERROR_READ_FAILED,
-                        f"Error reading kanban state: {str(e)}",
-                    )
-                state = None
-
-        if refusal := _check_reviewer_session_locked(
-            title, "reject_review", session_id, role, state
-        ):
-            return refusal
+                return _error(
+                    ERROR_READ_FAILED,
+                    f"Error reading kanban state: {str(e)}",
+                )
 
         lines = content.split('\n')
-        found_in_column, found_index, _ = _find_task_column(lines, title)
+        found_in_column, found_index, found_line = _find_task_column(lines, title)
+        full_title = extract_full_task_text(found_line) if found_line is not None else None
+
+        if refusal := _check_reviewer_session_locked(
+            title, "reject_review", session_id, role, state, full_title=full_title
+        ):
+            return refusal
 
         if found_in_column is None:
             return _error(
@@ -1241,6 +1415,19 @@ def _reject_review(
                 underlying_error=err,
             )
 
+        missing_columns = [
+            col for col in ("DONE", "TODO")
+            if not any(line.strip() == f"## {col}" for line in lines)
+        ]
+        if missing_columns:
+            return _error(
+                ERROR_COLUMN_NOT_IN_BOARD,
+                f"Required column(s) {', '.join(missing_columns)} not found in kanban board",
+                title=title,
+                column=missing_columns[0],
+                missing_columns=missing_columns,
+            )
+
         done_line, rework_line = _format_rework_entries(title, reason)
         lines.pop(found_index)
 
@@ -1253,24 +1440,28 @@ def _reject_review(
                 lines.insert(i + 1, rework_line)
                 break
 
-        try:
-            atomic_write_text(kanban_path, '\n'.join(lines))
-            if has_meta or state is not None:
-                record_task_rejection(
-                    ws,
-                    title,
-                    reason,
-                    session_id=session_id,
-                    role=role,
-                    stage=stage,
-                    model=model,
-                    state=state,
-                )
-        except Exception as e:
-            return _error(
-                ERROR_WRITE_FAILED,
-                f"Error writing kanban board: {str(e)}",
+        sidecar_fn = None
+        if has_meta:
+            state_key = resolve_task_state_key(state, title, full_title=full_title)
+            sidecar_fn = lambda: record_task_rejection(
+                ws,
+                state_key,
+                reason,
+                session_id=session_id,
+                role=role,
+                stage=stage,
+                model=model,
+                state=state,
             )
+
+        if err_resp := _write_board_and_sidecar(
+            kanban_path,
+            '\n'.join(lines),
+            original_bytes,
+            original_mtime_ns,
+            sidecar_fn=sidecar_fn,
+        ):
+            return err_resp
 
     annotation = f"REJECTED: {reason}; rework: Rework: {title}"
     return _ok(

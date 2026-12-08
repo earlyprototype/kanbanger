@@ -299,9 +299,10 @@ class StateManager:
                     raise ValueError("'tasks' is missing or not an object")
                 if "pending_create" in loaded:
                     pending = loaded["pending_create"]
+                    p_title = pending.get("title") if isinstance(pending, dict) else None
                     existing_pending = (
-                        tasks.get(pending.get("title"))
-                        if isinstance(pending, dict)
+                        tasks.get(p_title)
+                        if isinstance(p_title, str)
                         else None
                     )
                     already_bound = (
@@ -310,8 +311,8 @@ class StateManager:
                     )
                     if not (
                         isinstance(pending, dict)
-                        and isinstance(pending.get("title"), str)
-                        and pending["title"]
+                        and isinstance(p_title, str)
+                        and p_title
                         and not already_bound
                         and isinstance(pending.get("token"), str)
                         and re.fullmatch(r"[0-9a-f]{32}", pending["token"])
@@ -486,11 +487,21 @@ class StateManager:
             self.load()
             raise
 
-    def finish_create(self, item_id: str) -> None:
+    def finish_create(
+        self,
+        item_id: str,
+        *,
+        active_titles: Optional[Set[str]] = None,
+    ) -> None:
         """Replace the intent with its binding in one locked checkpoint."""
         if not isinstance(item_id, str) or not item_id:
             raise GitHubAPIError("Missing item ID for pending create")
-        self.update_task(self.state["pending_create"]["title"], item_id, None)
+        self.update_task(
+            self.state["pending_create"]["title"],
+            item_id,
+            None,
+            active_titles=active_titles,
+        )
         del self.state["pending_create"]
         self.save_locked()
     
@@ -547,14 +558,39 @@ class StateManager:
         """Get the stored status for a task title."""
         return self.state["tasks"].get(task_title, {}).get("status")
     
-    def update_task(self, task_title: str, item_id: str, status: Optional[str]):
-        """Update or add a task in the state, preserving any provenance fields."""
-        existing = self.state["tasks"].get(task_title)
+    def update_task(
+        self,
+        task_title: str,
+        item_id: str,
+        status: Optional[str],
+        *,
+        active_titles: Optional[Set[str]] = None,
+    ):
+        """Update or add a task in the state, preserving any provenance fields.
+
+        When binding a described card (`"Title - description"`) whose local
+        provenance was recorded under the bare title (`"Title"`), migrate that
+        unsynced provenance record onto the full synced key so no unbound
+        bare-title duplicate remains.
+        """
+        tasks = self.state["tasks"]
+        existing = tasks.get(task_title)
+        if not isinstance(existing, dict) and " - " in task_title:
+            bare_title = task_title.split(" - ", 1)[0].strip()
+            if (
+                bare_title
+                and bare_title != task_title
+                and (active_titles is None or bare_title not in active_titles)
+            ):
+                bare_record = tasks.get(bare_title)
+                if is_unsynced_provenance_record(bare_record):
+                    existing = tasks.pop(bare_title)
+                    tasks[task_title] = existing
         if isinstance(existing, dict):
             existing["item_id"] = item_id
             existing["status"] = status
         else:
-            self.state["tasks"][task_title] = {
+            tasks[task_title] = {
                 "item_id": item_id,
                 "status": status
             }
@@ -1017,7 +1053,12 @@ class Syncer:
         with kanban_lock(str(self.state.kanban_file.parent)):
             self._sync_locked(owner, repo_name, project_number)
 
-    def _recover_pending_create(self, project_id: str) -> None:
+    def _recover_pending_create(
+        self,
+        project_id: str,
+        *,
+        active_titles: Optional[Set[str]] = None,
+    ) -> None:
         pending = self.state.state.get("pending_create")
         if pending is None:
             return
@@ -1044,7 +1085,7 @@ class Syncer:
                 f"The card matching the pending create for {title!r} is already bound. "
                 f"Reconcile {marker} in Project {project_id} before another CREATE."
             )
-        self.state.finish_create(item_id)
+        self.state.finish_create(item_id, active_titles=active_titles)
 
     def _sync_locked(
         self, owner: str, repo_name: str, project_number: Optional[int]
@@ -1052,6 +1093,8 @@ class Syncer:
         """Plan from the latest board and bindings, then checkpoint each mutation."""
         print(f"Parsing {self.board.file_path}...")
         local_tasks = self.board.parse()
+        local_flat = _flatten_local_tasks(local_tasks)
+        active_titles = set(local_flat.keys())
         
         print(f"Loading state from {self.state.state_file}...")
         self.state.load()
@@ -1071,13 +1114,11 @@ class Syncer:
         self.status_options = status_options
         
         # Resolve the previous run before planning, even if its task was removed.
-        self._recover_pending_create(project_id)
+        self._recover_pending_create(project_id, active_titles=active_titles)
         self.state.set_project_info(repo_node_id, project_id)
         
         print(f"\nSynchronizing...")
-        plan = build_sync_plan(
-            _flatten_local_tasks(local_tasks), self.state.state["tasks"]
-        )
+        plan = build_sync_plan(local_flat, self.state.state["tasks"])
 
         for operation in plan["operations"]:
             action = operation["action"]
@@ -1097,7 +1138,7 @@ class Syncer:
                 # create_draft_issue and update_item_status leaves state
                 # desynced from GH (state thinks status set; GH has none;
                 # next sync sees stored == desired and skips forever).
-                self.state.finish_create(item_id)
+                self.state.finish_create(item_id, active_titles=active_titles)
 
                 # Set initial status
                 if desired_status in self.status_options:
@@ -1106,7 +1147,9 @@ class Syncer:
                         self.status_options[desired_status]
                     )
                     # Confirmed — persist status
-                    self.state.update_task(title, item_id, desired_status)
+                    self.state.update_task(
+                        title, item_id, desired_status, active_titles=active_titles
+                    )
                     self.state.save_locked()
                 else:
                     # No matching Status option on the Project. Item is

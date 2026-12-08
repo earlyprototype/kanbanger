@@ -54,7 +54,7 @@ AI-completed work isn't durable until a human has looked at it. Without that che
 
 Rejection isn't a dead end either: `reject_review` opens a new `Rework: <title>` task at the top of TODO, so feedback becomes the next actionable task instead of a comment that gets lost.
 
-When callers pass optional `session_id`, `role`, `stage`, or `model` fields, Kanbanger records task provenance in `.kanban.json` under `.kanban.lock` and refuses worker self-approval (`approve_done` and `reject_review`) with `unauthorized_worker_approval`. Human operators can also approve, reject, or inspect the queue directly from a terminal with `kanbanger approve`, `kanbanger reject`, and `kanbanger list`.
+When callers pass optional `session_id`, `role`, `stage`, or `model` fields, Kanbanger records task provenance in `.kanban.json` under `.kanban.lock`. Only `role` and `session_id` drive reviewer checks (`stage` and `model` record provenance only): calls carrying a non-reviewer `role` or a worker `session_id` are refused on `approve_done`, `reject_review`, and `move_task` into DONE with `unauthorized_worker_approval`, except `role="human_cli"`, which is exempt from session matching. Legacy calls that omit both `session_id` and `role` remain allowed (leaving `.kanban.json` untouched when `stage` and `model` are also omitted), and checks rely on supplied or hook-stamped metadata rather than cryptographic caller authentication. Human operators can also approve, reject, or inspect the queue directly from a terminal with `kanbanger approve`, `kanbanger reject`, and `kanbanger list`.
 
 ## Quick start
 
@@ -254,7 +254,7 @@ Your AI assistant gets these **tools**:
 | `convert_task_to_issue(title)` | Permanently convert one tracked draft to an Issue in `GITHUB_REPO`. Use the exact title from `get_sync_status()`. Returns the Issue number and URL. |
 | `get_sync_status()` | Check sync state |
 
-`add_task`, `move_task`, `propose_done`, `approve_done`, and `reject_review` also accept optional `session_id`, `role`, `stage`, and `model` fields (all defaulting to `None`). When provided, provenance is persisted atomically in `.kanban.json` (`assigned_session`, `role`, `stage`, `model`, `updated_at`, `proposed_by`, `approved_by`, `rejected_by`) and surfaced by `list_tasks(verbose=True)`. Calls that omit these fields keep the standard board and sync behavior unchanged.
+`add_task`, `move_task`, `propose_done`, `approve_done`, and `reject_review` also accept optional `session_id`, `role`, `stage`, and `model` fields (all defaulting to `None`). When provided, provenance is persisted atomically in `.kanban.json` (`assigned_session`, `role`, `stage`, `model`, `updated_at`, `proposed_by`, `approved_by`, `rejected_by`) and surfaced by `list_tasks(verbose=True)`. Only `role` and `session_id` participate in reviewer checks (`stage` and `model` record provenance only); calls that omit all provenance fields keep the standard board and sync behavior unchanged.
 
 These **resources** (always visible):
 

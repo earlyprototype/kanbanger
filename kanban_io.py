@@ -255,12 +255,61 @@ def parse_task_title_with_description(
     if not stripped.startswith("*"):
         return None
     title = stripped[1:].strip()  # remove leading *
-    if title.startswith("[ ]") or title.startswith("[x]"):
+    if title.startswith("[ ]") or title.startswith("[x]") or title.startswith("[X]"):
         title = title[3:].strip()  # remove checkbox
     if " - " in title:
         title_part, desc_part = title.split(" - ", 1)
         return title_part.strip(), desc_part.strip()
     return title, None
+
+
+def extract_full_task_text(line: str) -> Optional[str]:
+    """Return the full post-checkbox text of a markdown task line.
+
+    Matches the `title` key that `sync_kanban.LocalBoard.parse` stores in
+    `.kanban.json` (preserving any ` - description` suffix).
+    """
+    stripped = line.strip()
+    if not stripped.startswith("*"):
+        return None
+    body = stripped[1:].strip()
+    if body.startswith("[ ]") or body.startswith("[x]") or body.startswith("[X]"):
+        body = body[3:].strip()
+    return body or None
+
+
+def resolve_task_state_key(
+    state: Optional[dict],
+    title: str,
+    full_title: Optional[str] = None,
+) -> str:
+    """Resolve the `state["tasks"]` key for a task.
+
+    Synced cards with descriptions are keyed in `.kanban.json` by their full
+    post-checkbox text (`"Title - description"`), while unsynced local MCP
+    writes use the canonical bare `title`. Checking `full_title` first keeps
+    post-sync provenance updates attached to the synced record instead of
+    splitting them onto an unbound bare-title duplicate.
+    """
+    canonical_title = title.strip()
+    canonical_full = full_title.strip() if isinstance(full_title, str) else None
+    tasks = state.get("tasks") if isinstance(state, dict) else None
+    if isinstance(tasks, dict):
+        if canonical_full and canonical_full in tasks:
+            return canonical_full
+        if canonical_title in tasks:
+            existing = tasks[canonical_title]
+            # If the bare key already belongs to a different synced plain card,
+            # do not collide a newly added described card onto it.
+            if (
+                canonical_full
+                and canonical_full != canonical_title
+                and isinstance(existing, dict)
+                and existing.get("item_id")
+            ):
+                return canonical_full
+            return canonical_title
+    return canonical_title
 
 
 def _retry_windows_file_operation(operation, *paths):
@@ -541,21 +590,34 @@ def record_task_assignment(
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
     are None so legacy zero-metadata calls leave `.kanban.json` untouched.
     Existing sync keys (`item_id`, `status`) are preserved untouched.
+    When `assigned_session` changes to a different session and `role` or
+    `model` is omitted, stale values from the previous assignee are cleared.
     """
+    title = title.strip()
     session_id = normalize_session_id(session_id)
     if all(v is None for v in (session_id, role, stage, model)):
         return
     if state is None:
         state = read_state(workspace)
     entry = _ensure_task_record(state, title)
+    prev_session = normalize_session_id(
+        entry.get("assigned_session")
+        if isinstance(entry.get("assigned_session"), str)
+        else None
+    )
+    reassigned = session_id is not None and prev_session != session_id
     if session_id is not None:
         entry["assigned_session"] = session_id
     if role is not None:
         entry["role"] = role
+    elif reassigned:
+        entry.pop("role", None)
     if stage is not None:
         entry["stage"] = stage
     if model is not None:
         entry["model"] = model
+    elif reassigned:
+        entry.pop("model", None)
     entry["updated_at"] = utc_now_iso()
     write_provenance_state(workspace, state)
 
@@ -575,6 +637,7 @@ def record_task_proposal(
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
     are None so legacy zero-metadata calls leave `.kanban.json` untouched.
     """
+    title = title.strip()
     session_id = normalize_session_id(session_id)
     if all(v is None for v in (session_id, role, stage, model)):
         return
@@ -604,22 +667,17 @@ def record_task_approval(
     model: Optional[str] = None,
     state: Optional[dict] = None,
 ) -> None:
-    """Persist `approved_by` provenance on `approve_done`.
+    """Persist `approved_by` provenance on `approve_done` or REVIEW-to-DONE move.
 
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
-    are None and the task carries no prior provenance record.
+    (`session_id`, `role`, `stage`, `model`) are None so legacy zero-metadata
+    calls leave `.kanban.json` untouched.
     """
+    title = title.strip()
     session_id = normalize_session_id(session_id)
-    has_input = any(v is not None for v in (session_id, role, stage, model))
-    if not has_input:
-        if state is None:
-            if not state_exists(workspace):
-                return
-            state = read_state(workspace)
-        existing = state.get("tasks", {}).get(title)
-        if not isinstance(existing, dict) or not (PROVENANCE_KEYS & existing.keys()):
-            return
-    elif state is None:
+    if all(v is None for v in (session_id, role, stage, model)):
+        return
+    if state is None:
         state = read_state(workspace)
 
     now = utc_now_iso()
@@ -652,19 +710,14 @@ def record_task_rejection(
     """Persist `rejected_by` provenance on `reject_review`.
 
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
-    are None and the task carries no prior provenance record.
+    (`session_id`, `role`, `stage`, `model`) are None so legacy zero-metadata
+    calls leave `.kanban.json` untouched.
     """
+    title = title.strip()
     session_id = normalize_session_id(session_id)
-    has_input = any(v is not None for v in (session_id, role, stage, model))
-    if not has_input:
-        if state is None:
-            if not state_exists(workspace):
-                return
-            state = read_state(workspace)
-        existing = state.get("tasks", {}).get(title)
-        if not isinstance(existing, dict) or not (PROVENANCE_KEYS & existing.keys()):
-            return
-    elif state is None:
+    if all(v is None for v in (session_id, role, stage, model)):
+        return
+    if state is None:
         state = read_state(workspace)
 
     now = utc_now_iso()

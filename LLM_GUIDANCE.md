@@ -72,15 +72,23 @@ tools, not just convention.
 
 `add_task`, `move_task`, `propose_done`, `approve_done`, and `reject_review`
 accept optional `session_id`, `role`, `stage`, and `model` parameters. When
-supplied, Kanbanger records task provenance in `.kanban.json` under the board
-lock and surfaces it in `list_tasks(verbose=True)`.
+any of these fields are supplied, Kanbanger records task provenance in
+`.kanban.json` under the board lock and surfaces it in
+`list_tasks(verbose=True)`.
 
-Worker sessions cannot approve or reject work in REVIEW. If `role` is not an
-authorized reviewer role (`human`, `human_cli`, `human_principal`, `pm`), or if
-`session_id` matches the task's `assigned_session` or `proposed_by.session_id`,
-the server refuses `approve_done` and `reject_review` with
-`unauthorized_worker_approval` before modifying the board. Human operators can
-review from a terminal with `kanbanger approve "<title>"`,
+Only `role` and `session_id` drive the reviewer checks (`stage` and `model`
+record provenance only). Worker sessions cannot approve or reject work in
+REVIEW: if `role` is provided and is not an authorised reviewer role (`human`,
+`human_cli`, `human_principal`, `pm`), or if `session_id` matches the task's
+`assigned_session`, `proposed_by.session_id`, or a session recorded with a
+worker role, the server refuses `approve_done`, `reject_review`, and
+`move_task` into DONE with `unauthorized_worker_approval` before modifying the
+board. Two exemptions apply: `role="human_cli"` is exempt from session
+matching, and legacy calls that omit both `session_id` and `role` remain
+allowed (leaving `.kanban.json` untouched when `stage` and `model` are also
+omitted). These checks inspect supplied or
+hook-stamped metadata rather than cryptographic caller authentication. Human
+operators can review from a terminal with `kanbanger approve "<title>"`,
 `kanbanger reject "<title>" --reason "<reason>"`, and
 `kanbanger list --column REVIEW --verbose`.
 
