@@ -256,7 +256,7 @@ def test_full_approval_lifecycle_provenance_and_verbose_listing(
     assert approved["success"] is True
 
     state = json.loads((kanban_workspace / ".kanban.json").read_text(encoding="utf-8"))
-    stored = state["tasks"]["[GATE S1] Coverage Check"]
+    stored = state["tasks"]["[GATE S1] Coverage Check - 4-plane evidence"]
     assert stored["assigned_session"] == "sess-worker-1"
     assert stored["stage"] == "S1"
     assert stored["proposed_by"]["session_id"] == "sess-worker-1"
@@ -304,7 +304,14 @@ def test_full_rejection_lifecycle_provenance_and_verbose_listing(
     assert "Missing contradiction check" in (todo_verbose[0]["description"] or "")
 
     state = json.loads((kanban_workspace / ".kanban.json").read_text(encoding="utf-8"))
-    stored = state["tasks"]["Draft synthesis"]
+    rewritten_key = (
+        "Draft synthesis - REJECTED: Missing contradiction check; "
+        "rework: Rework: Draft synthesis"
+    )
+    assert "Draft synthesis" not in state["tasks"]
+    stored = state["tasks"][rewritten_key]
+    assert stored["assigned_session"] == "sess-worker-2"
+    assert stored["proposed_by"]["session_id"] == "sess-worker-2"
     assert stored["rejected_by"] == {
         "session_id": "sess-human-1",
         "role": "human_principal",
@@ -576,8 +583,11 @@ def test_cli_reject_stamps_human_cli_spawns_rework_and_validates_reason(
     assert "Need blinded stream C" in (todo_payload["TODO"][0]["description"] or "")
 
     state = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    assert state["tasks"]["Gate S3"]["rejected_by"]["role"] == "human_cli"
-    assert state["tasks"]["Gate S3"]["rejected_by"]["reason"] == "Need blinded stream C"
+    rewritten_gate = (
+        "Gate S3 - REJECTED: Need blinded stream C; rework: Rework: Gate S3"
+    )
+    assert state["tasks"][rewritten_gate]["rejected_by"]["role"] == "human_cli"
+    assert state["tasks"][rewritten_gate]["rejected_by"]["reason"] == "Need blinded stream C"
 
 
 def test_cli_list_filters_columns_and_surfaces_verbose_provenance(
@@ -944,7 +954,7 @@ def test_move_task_from_review_to_done_records_approval_without_overwriting_assi
         model="gemini-2.5-flash",
     )
 
-    msg = registered_tools["move_task"](
+    registered_tools["move_task"](
         "Review move task",
         "REVIEW",
         "DONE",
@@ -952,7 +962,10 @@ def test_move_task_from_review_to_done_records_approval_without_overwriting_assi
         role="pm",
         model="claude-opus",
     )
-    assert "Successfully moved 'Review move task' from REVIEW to DONE" == msg
+
+    columns = json.loads(registered_tools["list_tasks"]())
+    assert "Review move task" not in columns["REVIEW"]
+    assert "Review move task" in columns["DONE"]
 
     state = json.loads((kanban_workspace / ".kanban.json").read_text(encoding="utf-8"))
     rec = state["tasks"]["Review move task"]
@@ -1097,38 +1110,52 @@ def test_sidecar_write_failure_rolls_back_board_and_reports_rollback_failure_exp
 def test_list_tasks_verbose_acquires_kanban_lock_across_board_and_sidecar_reads(
     registered_tools, kanban_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
     registered_tools["add_task"]("Locked read", "TODO", session_id="w-1", role="worker")
 
-    lock_events: list[str] = []
     real_lock = tools_mod.kanban_lock
-    real_read_prov = tools_mod.read_all_task_provenance
-
+    published = {"done": False}
     from contextlib import contextmanager
 
     @contextmanager
-    def _tracked_lock(ws: str):
-        lock_events.append("enter")
+    def _publishing_lock(ws: str):
         with real_lock(ws):
-            try:
-                yield
-            finally:
-                lock_events.append("exit")
+            if not published["done"]:
+                published["done"] = True
+                # Simulate a concurrent writer committing both board and sidecar
+                # right before the verbose reader acquires the lock.
+                text = board_path.read_text(encoding="utf-8")
+                board_path.write_text(
+                    text.replace(
+                        "*   [ ] Locked read",
+                        "*   [ ] Locked read\n*   [ ] Post-lock row",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                state = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                state["tasks"]["Post-lock row"] = {
+                    "assigned_session": "w-post-lock",
+                    "role": "worker",
+                }
+                sidecar_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            yield
 
-    def _tracked_read_prov(ws: str):
-        lock_events.append("read_prov")
-        return real_read_prov(ws)
+    monkeypatch.setattr(tools_mod, "kanban_lock", _publishing_lock)
 
-    monkeypatch.setattr(tools_mod, "kanban_lock", _tracked_lock)
-    monkeypatch.setattr(tools_mod, "read_all_task_provenance", _tracked_read_prov)
+    # Non-verbose listing skips locking (does not trigger the lock fixture).
+    non_verbose = json.loads(registered_tools["list_tasks"](verbose=False))
+    assert "Post-lock row" not in non_verbose["TODO"]
+    assert published["done"] is False
 
-    # Non-verbose listing skips locking.
-    registered_tools["list_tasks"](verbose=False)
-    assert lock_events == []
-
-    # Verbose listing reads provenance while holding kanban_lock.
+    # Verbose listing reads the board AFTER acquiring the lock, so it observes
+    # both the post-acquisition board row and its matching provenance snapshot.
     verbose = json.loads(registered_tools["list_tasks"](verbose=True))
-    assert verbose["TODO"][0]["assigned_session"] == "w-1"
-    assert lock_events == ["enter", "read_prov", "exit"]
+    by_title = {item["title"]: item for item in verbose["TODO"]}
+    assert "Post-lock row" in by_title
+    assert by_title["Post-lock row"]["assigned_session"] == "w-post-lock"
+    assert by_title["Locked read"]["assigned_session"] == "w-1"
 
 
 class _OfflineDraftProject(GitHubClient):
@@ -1335,5 +1362,355 @@ def test_non_string_pending_create_title_raises_configuration_error_not_type_err
     preview = json.loads(registered_tools["sync_to_github"](dry_run=True))
     assert preview["success"] is False
     assert preview["error_code"] == "configuration_error"
+
+
+def test_rejecting_synced_described_card_preserves_provenance_before_and_after_sync(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"](
+        "Task",
+        "DOING",
+        description="details",
+        session_id="w-1",
+        role="worker",
+        stage="S1",
+        model="gemini-2.5-flash",
+    )
+    assert json.loads(
+        registered_tools["propose_done"](
+            "Task",
+            session_id="w-1",
+            role="worker",
+            model="gemini-2.5-flash",
+        )
+    )["success"] is True
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+
+    synced_before = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    orig_item_id = synced_before["tasks"]["Task - details"]["item_id"]
+    assert orig_item_id == "PVTI_1"
+
+    rejected = json.loads(
+        registered_tools["reject_review"](
+            "Task",
+            reason="Missing edge case",
+            session_id="pm-1",
+            role="pm",
+        )
+    )
+    assert rejected["success"] is True
+
+    rewritten_key = "Task - REJECTED: Missing edge case; rework: Rework: Task"
+    after_reject = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    # Old synced record keeps its binding so next sync archives the old remote card.
+    assert after_reject["tasks"]["Task - details"]["item_id"] == orig_item_id
+    assert after_reject["tasks"]["Task - details"]["status"] == "Review"
+    # Rewritten card carries full provenance immediately.
+    rewritten_rec = after_reject["tasks"][rewritten_key]
+    assert "item_id" not in rewritten_rec
+    assert rewritten_rec["assigned_session"] == "w-1"
+    assert rewritten_rec["role"] == "worker"
+    assert rewritten_rec["stage"] == "S1"
+    assert rewritten_rec["model"] == "gemini-2.5-flash"
+    assert rewritten_rec["proposed_by"]["session_id"] == "w-1"
+    assert rewritten_rec["rejected_by"]["session_id"] == "pm-1"
+    assert rewritten_rec["rejected_by"]["role"] == "pm"
+    assert rewritten_rec["rejected_by"]["reason"] == "Missing edge case"
+
+    # list_tasks(verbose=True) immediately surfaces provenance before next sync.
+    done_before_sync = json.loads(
+        registered_tools["list_tasks"](column="DONE", verbose=True)
+    )["DONE"]
+    assert len(done_before_sync) == 1
+    assert done_before_sync[0]["title"] == "Task"
+    assert done_before_sync[0]["assigned_session"] == "w-1"
+    assert done_before_sync[0]["proposed_by"]["session_id"] == "w-1"
+    assert done_before_sync[0]["rejected_by"]["reason"] == "Missing edge case"
+
+    # Next sync archives the old remote card and binds provenance onto the rewritten card.
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    after_sync = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert "Task - details" not in after_sync["tasks"]
+    assert orig_item_id not in project.cards
+    synced_rewritten = after_sync["tasks"][rewritten_key]
+    assert synced_rewritten["item_id"].startswith("PVTI_")
+    assert synced_rewritten["item_id"] != orig_item_id
+    assert synced_rewritten["status"] == "Done"
+    assert synced_rewritten["assigned_session"] == "w-1"
+    assert synced_rewritten["role"] == "worker"
+    assert synced_rewritten["stage"] == "S1"
+    assert synced_rewritten["proposed_by"]["session_id"] == "w-1"
+    assert synced_rewritten["rejected_by"]["session_id"] == "pm-1"
+
+    # list_tasks(verbose=True) still surfaces full provenance after sync.
+    done_after_sync = json.loads(
+        registered_tools["list_tasks"](column="DONE", verbose=True)
+    )["DONE"]
+    assert len(done_after_sync) == 1
+    assert done_after_sync[0]["assigned_session"] == "w-1"
+    assert done_after_sync[0]["rejected_by"]["session_id"] == "pm-1"
+
+    # Zero-metadata rejection on a synced described card still leaves .kanban.json untouched.
+    registered_tools["add_task"]("ZeroMeta", "DOING", description="notes", session_id="w-z", role="worker")
+    registered_tools["propose_done"]("ZeroMeta", session_id="w-z", role="worker")
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    before_zero = sidecar_path.read_bytes()
+    assert json.loads(
+        registered_tools["reject_review"]("ZeroMeta", reason="Legacy reject")
+    )["success"] is True
+    assert sidecar_path.read_bytes() == before_zero
+
+
+def test_unsynced_plain_and_described_cards_with_same_bare_title_keep_distinct_provenance(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"](
+        "Coverage",
+        "TODO",
+        session_id="plain-worker",
+        role="worker",
+    )
+    registered_tools["add_task"](
+        "Coverage",
+        "DOING",
+        description="Check totals",
+        session_id="described-worker",
+        role="worker",
+    )
+    # Also add a described card with NO metadata alongside a plain card with metadata.
+    registered_tools["add_task"](
+        "SoloPlain",
+        "TODO",
+        session_id="solo-plain-worker",
+        role="worker",
+    )
+    registered_tools["add_task"](
+        "SoloPlain",
+        "DOING",
+        description="No meta described",
+    )
+
+    state = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert state["tasks"]["Coverage"]["assigned_session"] == "plain-worker"
+    assert state["tasks"]["Coverage - Check totals"]["assigned_session"] == "described-worker"
+    assert state["tasks"]["SoloPlain"]["assigned_session"] == "solo-plain-worker"
+    assert "SoloPlain - No meta described" not in state["tasks"]
+
+    # Verbose listing keeps plain and described provenance completely separate.
+    verbose = json.loads(registered_tools["list_tasks"](verbose=True))
+    todo_by_title = {item["title"]: item for item in verbose["TODO"]}
+    doing_by_title = {item["title"]: item for item in verbose["DOING"]}
+    assert todo_by_title["Coverage"]["assigned_session"] == "plain-worker"
+    assert doing_by_title["Coverage"]["assigned_session"] == "described-worker"
+    assert todo_by_title["SoloPlain"]["assigned_session"] == "solo-plain-worker"
+    assert "assigned_session" not in doing_by_title["SoloPlain"]
+
+    # Moving the described card and deleting it affects only the described key.
+    assert "Successfully moved" in registered_tools["move_task"](
+        "Coverage", "DOING", "REVIEW", session_id="described-worker", role="worker"
+    )
+    denied = json.loads(
+        registered_tools["move_task"](
+            "Coverage", "REVIEW", "DONE", session_id="described-worker"
+        )
+    )
+    assert denied["success"] is False
+    assert denied["error_code"] == "unauthorized_worker_approval"
+
+    assert "Successfully deleted" in registered_tools["delete_task"]("Coverage", "REVIEW")
+    after_delete = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert "Coverage - Check totals" not in after_delete["tasks"]
+    assert after_delete["tasks"]["Coverage"]["assigned_session"] == "plain-worker"
+
+    # Re-add described card and verify first sync binds both cards distinctly.
+    registered_tools["add_task"](
+        "Coverage",
+        "DOING",
+        description="Check totals",
+        session_id="described-worker-2",
+        role="worker",
+    )
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    synced = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert synced["tasks"]["Coverage"]["assigned_session"] == "plain-worker"
+    assert synced["tasks"]["Coverage - Check totals"]["assigned_session"] == "described-worker-2"
+    assert synced["tasks"]["Coverage"]["item_id"] != synced["tasks"]["Coverage - Check totals"]["item_id"]
+
+
+def test_legacy_bare_title_provenance_record_still_migrates_on_first_sync(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    # Seed a described card on the board and a legacy bare-title unsynced record in .kanban.json.
+    registered_tools["add_task"]("LegacyDesc", "TODO", description="with details")
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "repo_node_id": None,
+                "project_id": None,
+                "board_key": None,
+                "tasks": {
+                    "LegacyDesc": {
+                        "assigned_session": "w-legacy",
+                        "role": "worker",
+                        "stage": "S1",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+
+    migrated = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert "LegacyDesc" not in migrated["tasks"]
+    rec = migrated["tasks"]["LegacyDesc - with details"]
+    assert rec["item_id"] == "PVTI_1"
+    assert rec["status"] == "Todo"
+    assert rec["assigned_session"] == "w-legacy"
+    assert rec["role"] == "worker"
+
+
+def test_delete_last_local_task_preserves_unknown_top_level_sidecar_fields(
+    registered_tools, kanban_workspace: Path
+):
+    sidecar_path = kanban_workspace / ".kanban.json"
+    registered_tools["add_task"]("Temp task", "TODO", session_id="w-temp", role="worker")
+
+    data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    data["future_extension"] = {"keep": True}
+    sidecar_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    assert "Successfully deleted" in registered_tools["delete_task"]("Temp task", "TODO")
+    assert sidecar_path.exists()
+    after = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert after["tasks"] == {}
+    assert after["future_extension"] == {"keep": True}
+
+
+def test_list_tasks_verbose_returns_structured_read_failed_when_lock_unavailable(
+    registered_tools, kanban_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    def _deny_lock(_ws: str):
+        raise PermissionError("cannot create .kanban.lock")
+
+    monkeypatch.setattr(tools_mod, "kanban_lock", _deny_lock)
+
+    raw = registered_tools["list_tasks"](verbose=True)
+    payload = json.loads(raw)
+    assert payload["success"] is False
+    assert payload["error_code"] == "read_failed"
+
+    rc = cli.main(["list", "--verbose", "--project-dir", str(kanban_workspace)])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "read_failed"
+
+
+def test_verbose_listing_resolves_unfiltered_task_map_before_projecting_provenance(
+    registered_tools, kanban_workspace: Path
+):
+    sidecar_path = kanban_workspace / ".kanban.json"
+    registered_tools["add_task"]("Coverage", "TODO", description="Check totals")
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "repo_node_id": "R_repo",
+                "project_id": "PVT_proj",
+                "board_key": None,
+                "tasks": {
+                    "Coverage": {
+                        "item_id": "PVTI_plain",
+                        "status": "Done",
+                        "assigned_session": "w-plain-old",
+                        "role": "worker",
+                    },
+                    "Coverage - Check totals": {
+                        "item_id": "PVTI_desc",
+                        "status": "Todo",
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    todo_verbose = json.loads(
+        registered_tools["list_tasks"](column="TODO", verbose=True)
+    )["TODO"]
+    assert todo_verbose == [{"title": "Coverage", "description": "Check totals"}]
+
+
+def test_sync_prunes_orphaned_unsynced_local_provenance_without_remote_archive(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"]("Manual delete", "TODO", session_id="w-orphan", role="worker")
+    registered_tools["add_task"]("Keep card", "TODO", session_id="w-keep", role="worker")
+
+    # Simulate manual removal of the unsynced provenance-bearing row from _kanban.md.
+    text = board_path.read_text(encoding="utf-8")
+    board_path.write_text(text.replace("*   [ ] Manual delete\n", ""), encoding="utf-8")
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+
+    saved = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert "Manual delete" not in saved["tasks"]
+    assert saved["tasks"]["Keep card"]["assigned_session"] == "w-keep"
+
+    # Re-adding a metadata-free card with the same title does not inherit stale provenance.
+    registered_tools["add_task"]("Manual delete", "TODO")
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    saved2 = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert "assigned_session" not in saved2["tasks"]["Manual delete"]
+    assert "role" not in saved2["tasks"]["Manual delete"]
+
+
+def test_zero_metadata_rejection_of_synced_plain_card_carries_provenance_on_next_sync(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"]("PlainSync", "DOING", session_id="w-ps", role="worker", stage="S1")
+    registered_tools["propose_done"]("PlainSync", session_id="w-ps", role="worker")
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+
+    before_zero = sidecar_path.read_bytes()
+    assert json.loads(
+        registered_tools["reject_review"]("PlainSync", reason="Rework needed")
+    )["success"] is True
+    assert sidecar_path.read_bytes() == before_zero
+
+    # Next sync binds the rewritten DONE card with carried-over provenance and archives PlainSync.
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    after = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    rewritten_key = "PlainSync - REJECTED: Rework needed; rework: Rework: PlainSync"
+    rework_key = "Rework: PlainSync - Reason: Rework needed; Original task: PlainSync"
+    assert "PlainSync" not in after["tasks"]
+    assert after["tasks"][rewritten_key]["assigned_session"] == "w-ps"
+    assert after["tasks"][rewritten_key]["proposed_by"]["session_id"] == "w-ps"
+    assert "assigned_session" not in after["tasks"][rework_key]
 
 

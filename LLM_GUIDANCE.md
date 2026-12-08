@@ -76,6 +76,17 @@ any of these fields are supplied, Kanbanger records task provenance in
 `.kanban.json` under the board lock and surfaces it in
 `list_tasks(verbose=True)`.
 
+Worker sessions should stamp their `session_id` and `role="worker"` when
+claiming and proposing work so reviewer checks can identify the executor:
+
+```text
+move_task("Build feature", "TODO", "DOING", session_id="worker-1", role="worker")
+propose_done("Build feature", session_id="worker-1", role="worker")
+```
+
+Calling `propose_done(title)` without `session_id` or `role` is legacy
+behaviour and records no session identity for the reviewer check to compare.
+
 Only `role` and `session_id` drive the reviewer checks (`stage` and `model`
 record provenance only). Worker sessions cannot approve or reject work in
 REVIEW: if `role` is provided and is not an authorised reviewer role (`human`,
@@ -86,9 +97,9 @@ worker role, the server refuses `approve_done`, `reject_review`, and
 board. Two exemptions apply: `role="human_cli"` is exempt from session
 matching, and legacy calls that omit both `session_id` and `role` remain
 allowed (leaving `.kanban.json` untouched when `stage` and `model` are also
-omitted). These checks inspect supplied or
-hook-stamped metadata rather than cryptographic caller authentication. Human
-operators can review from a terminal with `kanbanger approve "<title>"`,
+omitted). These checks inspect supplied or hook-stamped metadata rather than
+cryptographic caller authentication. Human operators can review from a
+terminal with `kanbanger approve "<title>"`,
 `kanbanger reject "<title>" --reason "<reason>"`, and
 `kanbanger list --column REVIEW --verbose`.
 

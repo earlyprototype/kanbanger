@@ -54,7 +54,20 @@ AI-completed work isn't durable until a human has looked at it. Without that che
 
 Rejection isn't a dead end either: `reject_review` opens a new `Rework: <title>` task at the top of TODO, so feedback becomes the next actionable task instead of a comment that gets lost.
 
-When callers pass optional `session_id`, `role`, `stage`, or `model` fields, Kanbanger records task provenance in `.kanban.json` under `.kanban.lock`. Only `role` and `session_id` drive reviewer checks (`stage` and `model` record provenance only): calls carrying a non-reviewer `role` or a worker `session_id` are refused on `approve_done`, `reject_review`, and `move_task` into DONE with `unauthorized_worker_approval`, except `role="human_cli"`, which is exempt from session matching. Legacy calls that omit both `session_id` and `role` remain allowed (leaving `.kanban.json` untouched when `stage` and `model` are also omitted), and checks rely on supplied or hook-stamped metadata rather than cryptographic caller authentication. Human operators can also approve, reject, or inspect the queue directly from a terminal with `kanbanger approve`, `kanbanger reject`, and `kanbanger list`.
+When callers pass optional `session_id`, `role`, `stage`, or `model` fields,
+Kanbanger records task provenance in `.kanban.json` under `.kanban.lock`. Only
+`role` and `session_id` drive reviewer checks (`stage` and `model` record
+provenance only): calls carrying a non-reviewer `role`, or a `session_id`
+matching the task's assigned or proposing session or a session recorded with a
+non-reviewer role, are refused on `approve_done`, `reject_review`, and
+`move_task` into DONE with `unauthorized_worker_approval`, except
+`role="human_cli"`, which is exempt from session matching. Legacy calls that
+omit both `session_id` and `role` remain allowed (leaving `.kanban.json`
+untouched when `stage` and `model` are also omitted), and checks rely on
+supplied or hook-stamped metadata rather than cryptographic caller
+authentication. Human operators can also approve, reject, or inspect the queue
+directly from a terminal with `kanbanger approve`, `kanbanger reject`, and
+`kanbanger list`.
 
 ## Quick start
 

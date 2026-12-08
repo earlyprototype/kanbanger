@@ -16,6 +16,7 @@ Audit-driven foundation for tools.py mutations:
 
 from __future__ import annotations
 
+import copy
 import errno
 import json
 import os
@@ -282,34 +283,40 @@ def resolve_task_state_key(
     state: Optional[dict],
     title: str,
     full_title: Optional[str] = None,
+    *,
+    plain_card_exists: bool = False,
 ) -> str:
-    """Resolve the `state["tasks"]` key for a task.
+    """Resolve the `state["tasks"]` key for an existing task.
 
-    Synced cards with descriptions are keyed in `.kanban.json` by their full
-    post-checkbox text (`"Title - description"`), while unsynced local MCP
-    writes use the canonical bare `title`. Checking `full_title` first keeps
-    post-sync provenance updates attached to the synced record instead of
-    splitting them onto an unbound bare-title duplicate.
+    Cards are keyed in `.kanban.json` by their full post-checkbox text
+    (`"Title"` for plain cards, `"Title - description"` for described cards)
+    so plain and described cards with the same bare title never collide and
+    local provenance aligns directly with `sync_kanban`.
+
+    For backwards compatibility with pre-existing unsynced bare-title records,
+    falls back to `title` only when `full_title` is not yet in `state["tasks"]`,
+    no separate plain card with the same bare title exists on the board, and
+    the bare-title entry is an unsynced provenance-only record.
     """
     canonical_title = title.strip()
-    canonical_full = full_title.strip() if isinstance(full_title, str) else None
+    canonical_full = (
+        full_title.strip()
+        if isinstance(full_title, str) and full_title.strip()
+        else None
+    )
+    if not canonical_full or canonical_full == canonical_title:
+        return canonical_title
     tasks = state.get("tasks") if isinstance(state, dict) else None
     if isinstance(tasks, dict):
-        if canonical_full and canonical_full in tasks:
+        if canonical_full in tasks:
             return canonical_full
-        if canonical_title in tasks:
-            existing = tasks[canonical_title]
-            # If the bare key already belongs to a different synced plain card,
-            # do not collide a newly added described card onto it.
-            if (
-                canonical_full
-                and canonical_full != canonical_title
-                and isinstance(existing, dict)
-                and existing.get("item_id")
-            ):
-                return canonical_full
+        if (
+            not plain_card_exists
+            and canonical_title in tasks
+            and is_unsynced_provenance_record(tasks[canonical_title])
+        ):
             return canonical_title
-    return canonical_title
+    return canonical_full
 
 
 def _retry_windows_file_operation(operation, *paths):
@@ -706,19 +713,42 @@ def record_task_rejection(
     stage: Optional[str] = None,
     model: Optional[str] = None,
     state: Optional[dict] = None,
+    source_title: Optional[str] = None,
 ) -> None:
     """Persist `rejected_by` provenance on `reject_review`.
 
     Caller must hold `kanban_lock(workspace)`. No-op when all metadata fields
     (`session_id`, `role`, `stage`, `model`) are None so legacy zero-metadata
     calls leave `.kanban.json` untouched.
+
+    When `reject_review` rewrites the DONE line (from `source_title` to
+    `title`), carry existing provenance onto `title`: preserve a synced
+    `source_title` record's `item_id`/`status` for remote archive sync while
+    copying its provenance onto `title`, or move an unsynced `source_title`
+    record directly onto `title`.
     """
     title = title.strip()
+    source_key = (
+        source_title.strip()
+        if isinstance(source_title, str) and source_title.strip()
+        else None
+    )
     session_id = normalize_session_id(session_id)
     if all(v is None for v in (session_id, role, stage, model)):
         return
     if state is None:
         state = read_state(workspace)
+
+    tasks = state.setdefault("tasks", {})
+    if source_key and source_key != title:
+        source_record = tasks.get(source_key)
+        if isinstance(source_record, dict):
+            target_record = _ensure_task_record(state, title)
+            for key in PROVENANCE_KEYS:
+                if key in source_record and key not in target_record:
+                    target_record[key] = copy.deepcopy(source_record[key])
+            if not source_record.get("item_id"):
+                tasks.pop(source_key, None)
 
     now = utc_now_iso()
     entry = _ensure_task_record(state, title)
@@ -735,6 +765,16 @@ def record_task_rejection(
     entry["rejected_by"] = rejected_by
     entry["updated_at"] = now
     write_provenance_state(workspace, state)
+
+
+def extract_task_provenance(record: object) -> dict:
+    """Return non-None provenance fields from a single task state record."""
+    if not isinstance(record, dict):
+        return {}
+    return {
+        k: v for k, v in record.items()
+        if k in PROVENANCE_KEYS and v is not None
+    }
 
 
 def read_all_task_provenance(workspace: str) -> dict:
@@ -754,12 +794,7 @@ def read_all_task_provenance(workspace: str) -> dict:
         return {}
     result = {}
     for title, record in tasks.items():
-        if not isinstance(record, dict):
-            continue
-        prov = {
-            k: v for k, v in record.items()
-            if k in PROVENANCE_KEYS and v is not None
-        }
+        prov = extract_task_provenance(record)
         if prov:
             result[title] = prov
     return result

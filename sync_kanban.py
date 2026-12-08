@@ -3,6 +3,7 @@ kanban-project-sync
 
 Sync a markdown kanban board to GitHub Projects.
 """
+import copy
 import re
 import os
 import sys
@@ -17,6 +18,7 @@ from typing import Dict, Iterator, List, NoReturn, Optional, Set, Tuple
 from uuid import uuid4
 
 from kanban_io import (
+    PROVENANCE_KEYS,
     atomic_write_bytes,
     atomic_write_json,
     extract_board_key,
@@ -586,6 +588,19 @@ class StateManager:
                 if is_unsynced_provenance_record(bare_record):
                     existing = tasks.pop(bare_title)
                     tasks[task_title] = existing
+                elif (
+                    " - REJECTED: " in task_title
+                    and isinstance(bare_record, dict)
+                    and bare_record.get("item_id")
+                ):
+                    copied = {
+                        k: copy.deepcopy(v)
+                        for k, v in bare_record.items()
+                        if k in PROVENANCE_KEYS
+                    }
+                    if copied:
+                        existing = copied
+                        tasks[task_title] = existing
         if isinstance(existing, dict):
             existing["item_id"] = item_id
             existing["status"] = status
@@ -1197,6 +1212,18 @@ class Syncer:
                 # D7: persist after each archive so the local state matches
                 # the GH-side archive even if the loop is interrupted.
                 self.state.save_locked()
+
+        # Prune orphaned unsynced local provenance records whose board lines
+        # were removed outside MCP (without archiving any remote item).
+        # Runs after plan operations so active described cards and pending
+        # creates have already bound or migrated their provenance.
+        orphaned_local = [
+            title
+            for title, record in self.state.state["tasks"].items()
+            if title not in local_flat and is_unsynced_provenance_record(record)
+        ]
+        for orphan_title in orphaned_local:
+            self.state.remove_task(orphan_title)
 
         # End-of-loop save remains as a defensive flush; a no-op when
         # per-item saves already covered every mutation, but cheap and

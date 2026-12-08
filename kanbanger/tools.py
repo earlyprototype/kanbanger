@@ -14,6 +14,7 @@ import subprocess
 import threading
 from contextlib import redirect_stdout
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Optional, Tuple
 
@@ -30,6 +31,7 @@ from kanban_io import (
     atomic_write_text,
     discover_columns,
     extract_full_task_text,
+    extract_task_provenance,
     kanban_lock,
     normalize_session_id,
     parse_task_title_with_description as _parse_task_title_with_description,
@@ -54,6 +56,14 @@ from .provision import provision_project, validate_install_mode
 # add_task call create or shadow board structure.
 _TASK_LINE_PREFIX_RE = re.compile(r"^\*\s+\[")
 _LEADING_CHECKBOX_RE = re.compile(r"^(\s*[\*\-]\s+)\[[ xX]\]")
+_EMPTY_STATE_UNLINK_KEYS = frozenset({
+    "schema_version",
+    "repo_node_id",
+    "project_id",
+    "board_key",
+    "tasks",
+    "sessions",
+})
 TITLE_MAX_LEN = 500
 
 # E2: stable snake_case error codes for structured MCP tool error
@@ -343,6 +353,16 @@ def _check_reviewer_role_prelock(
     return None
 
 
+def _has_plain_card(lines: list, title: str) -> bool:
+    """Return True if any task line on the board is a plain card (no description) with `title`."""
+    canonical = title.strip()
+    for line in lines:
+        parsed = _parse_task_title_with_description(line)
+        if parsed is not None and parsed[0] == canonical and parsed[1] is None:
+            return True
+    return False
+
+
 def _set_task_checkbox(line: str, checked: bool) -> str:
     """Update only the leading markdown checkbox on a task line."""
     box = "[x]" if checked else "[ ]"
@@ -408,6 +428,7 @@ def _check_reviewer_session_locked(
     state: Optional[dict],
     *,
     full_title: Optional[str] = None,
+    plain_card_exists: bool = False,
 ) -> Optional[str]:
     """Refuse worker self-approval when `session_id` matches task provenance."""
     clean_sid = normalize_session_id(session_id)
@@ -424,14 +445,19 @@ def _check_reviewer_session_locked(
     if not isinstance(tasks, dict):
         tasks = {}
 
-    state_key = resolve_task_state_key(state, canonical_title, full_title=full_title)
+    state_key = resolve_task_state_key(
+        state,
+        canonical_title,
+        full_title=full_title,
+        plain_card_exists=plain_card_exists,
+    )
     task_record = tasks.get(state_key)
     if not isinstance(task_record, dict):
         for raw_key, candidate in tasks.items():
             if (
                 isinstance(raw_key, str)
                 and isinstance(candidate, dict)
-                and raw_key.strip() == canonical_title
+                and raw_key.strip() == state_key
             ):
                 task_record = candidate
                 break
@@ -646,8 +672,9 @@ def _add_task(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(state, title, full_title=full_title)
-            sidecar_fn = lambda: record_task_assignment(
+            state_key = full_title or title
+            sidecar_fn = partial(
+                record_task_assignment,
                 ws,
                 state_key,
                 session_id=session_id,
@@ -790,10 +817,17 @@ def _move_task(
                         break
 
         full_title = extract_full_task_text(task_line) if task_line is not None else None
+        plain_card_exists = _has_plain_card(lines, title)
 
         if to_column == "DONE":
             if refusal := _check_reviewer_session_locked(
-                title, "move_task", session_id, role, state, full_title=full_title
+                title,
+                "move_task",
+                session_id,
+                role,
+                state,
+                full_title=full_title,
+                plain_card_exists=plain_card_exists,
             ):
                 return refusal
 
@@ -836,9 +870,15 @@ def _move_task(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(state, title, full_title=full_title)
+            state_key = resolve_task_state_key(
+                state,
+                title,
+                full_title=full_title,
+                plain_card_exists=plain_card_exists,
+            )
             if to_column == "DONE":
-                sidecar_fn = lambda: record_task_approval(
+                sidecar_fn = partial(
+                    record_task_approval,
                     ws,
                     state_key,
                     session_id=session_id,
@@ -848,7 +888,8 @@ def _move_task(
                     state=state,
                 )
             else:
-                sidecar_fn = lambda: record_task_assignment(
+                sidecar_fn = partial(
+                    record_task_assignment,
                     ws,
                     state_key,
                     session_id=session_id,
@@ -951,6 +992,7 @@ def _delete_task(
             )
 
         full_title = extract_full_task_text(deleted_line) if deleted_line is not None else None
+        plain_card_exists = _has_plain_card(lines, title)
         lines.pop(task_index)
         while (
             0 < task_index < len(lines)
@@ -965,16 +1007,19 @@ def _delete_task(
             try:
                 candidate_state = read_state(ws)
                 state_key = resolve_task_state_key(
-                    candidate_state, title, full_title=full_title
+                    candidate_state,
+                    title,
+                    full_title=full_title,
+                    plain_card_exists=plain_card_exists,
                 )
                 existing_record = candidate_state.get("tasks", {}).get(state_key)
                 if isinstance(existing_record, dict) and not existing_record.get("item_id"):
                     del candidate_state["tasks"][state_key]
                     if (
-                        not candidate_state["tasks"]
+                        set(candidate_state.keys()) <= _EMPTY_STATE_UNLINK_KEYS
+                        and not candidate_state["tasks"]
                         and candidate_state.get("repo_node_id") is None
                         and candidate_state.get("project_id") is None
-                        and "pending_create" not in candidate_state
                         and not candidate_state.get("sessions")
                     ):
                         unlink_never_synced_sidecar = True
@@ -985,9 +1030,9 @@ def _delete_task(
 
         sidecar_fn = None
         if unlink_never_synced_sidecar:
-            sidecar_fn = lambda: unlink_with_retry(Path(state_path(ws)))
+            sidecar_fn = partial(unlink_with_retry, Path(state_path(ws)))
         elif unsynced_state_to_clean is not None:
-            sidecar_fn = lambda: write_provenance_state(ws, unsynced_state_to_clean)
+            sidecar_fn = partial(write_provenance_state, ws, unsynced_state_to_clean)
 
         if err_resp := _write_board_and_sidecar(
             kanban_path,
@@ -1016,17 +1061,22 @@ def _list_tasks(
             kanban_path=kanban_path,
         )
 
+    raw_state: Optional[dict] = None
     if verbose:
-        with kanban_lock(ws):
-            try:
+        try:
+            with kanban_lock(ws):
                 with open(kanban_path, 'r', encoding='utf-8') as f:
                     content = f.read()
-            except Exception as e:
-                return _error(
-                    ERROR_READ_FAILED,
-                    f"Error reading kanban board: {str(e)}",
-                )
-            provenance_by_title = read_all_task_provenance(ws)
+                if state_exists(ws):
+                    try:
+                        raw_state = read_state(ws)
+                    except (OSError, ValueError):
+                        raw_state = None
+        except Exception as e:
+            return _error(
+                ERROR_READ_FAILED,
+                f"Error reading kanban board: {str(e)}",
+            )
     else:
         try:
             with open(kanban_path, 'r', encoding='utf-8') as f:
@@ -1036,9 +1086,20 @@ def _list_tasks(
                 ERROR_READ_FAILED,
                 f"Error reading kanban board: {str(e)}",
             )
-        provenance_by_title = {}
 
     lines = content.split('\n')
+    plain_titles_on_board: set = set()
+    if verbose:
+        for line in lines:
+            parsed_line = _parse_task_title_with_description(line)
+            if parsed_line is not None and parsed_line[1] is None:
+                plain_titles_on_board.add(parsed_line[0])
+
+    raw_tasks = (
+        raw_state.get("tasks", {})
+        if isinstance(raw_state, dict) and isinstance(raw_state.get("tasks"), dict)
+        else {}
+    )
     tasks: dict = {}
     seen_per_column: dict = {}
     current_column = None
@@ -1064,11 +1125,13 @@ def _list_tasks(
                 if verbose:
                     item_dict = {"title": title, "description": description}
                     full_text = extract_full_task_text(line)
-                    task_prov = (
-                        provenance_by_title.get(full_text)
-                        if full_text and full_text in provenance_by_title
-                        else provenance_by_title.get(title)
+                    state_key = resolve_task_state_key(
+                        raw_state,
+                        title,
+                        full_title=full_text,
+                        plain_card_exists=(title in plain_titles_on_board),
                     )
+                    task_prov = extract_task_provenance(raw_tasks.get(state_key))
                     if task_prov:
                         item_dict.update(task_prov)
                     tasks[current_column].append(item_dict)
@@ -1159,6 +1222,7 @@ def _propose_done(
             )
 
         full_title = extract_full_task_text(found_line)
+        plain_card_exists = _has_plain_card(lines, title)
         lines.pop(found_index)
         for i, line in enumerate(lines):
             if line.strip() == "## REVIEW":
@@ -1167,8 +1231,14 @@ def _propose_done(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(state, title, full_title=full_title)
-            sidecar_fn = lambda: record_task_proposal(
+            state_key = resolve_task_state_key(
+                state,
+                title,
+                full_title=full_title,
+                plain_card_exists=plain_card_exists,
+            )
+            sidecar_fn = partial(
+                record_task_proposal,
                 ws,
                 state_key,
                 session_id=session_id,
@@ -1246,9 +1316,16 @@ def _approve_done(
         lines = content.split('\n')
         found_in_column, found_index, found_line = _find_task_column(lines, title)
         full_title = extract_full_task_text(found_line) if found_line is not None else None
+        plain_card_exists = _has_plain_card(lines, title)
 
         if refusal := _check_reviewer_session_locked(
-            title, "approve_done", session_id, role, state, full_title=full_title
+            title,
+            "approve_done",
+            session_id,
+            role,
+            state,
+            full_title=full_title,
+            plain_card_exists=plain_card_exists,
         ):
             return refusal
 
@@ -1285,8 +1362,14 @@ def _approve_done(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(state, title, full_title=full_title)
-            sidecar_fn = lambda: record_task_approval(
+            state_key = resolve_task_state_key(
+                state,
+                title,
+                full_title=full_title,
+                plain_card_exists=plain_card_exists,
+            )
+            sidecar_fn = partial(
+                record_task_approval,
                 ws,
                 state_key,
                 session_id=session_id,
@@ -1374,9 +1457,16 @@ def _reject_review(
         lines = content.split('\n')
         found_in_column, found_index, found_line = _find_task_column(lines, title)
         full_title = extract_full_task_text(found_line) if found_line is not None else None
+        plain_card_exists = _has_plain_card(lines, title)
 
         if refusal := _check_reviewer_session_locked(
-            title, "reject_review", session_id, role, state, full_title=full_title
+            title,
+            "reject_review",
+            session_id,
+            role,
+            state,
+            full_title=full_title,
+            plain_card_exists=plain_card_exists,
         ):
             return refusal
 
@@ -1429,6 +1519,7 @@ def _reject_review(
             )
 
         done_line, rework_line = _format_rework_entries(title, reason)
+        rewritten_key = extract_full_task_text(done_line) or title
         lines.pop(found_index)
 
         for i, line in enumerate(lines):
@@ -1442,16 +1533,23 @@ def _reject_review(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(state, title, full_title=full_title)
-            sidecar_fn = lambda: record_task_rejection(
+            source_key = resolve_task_state_key(
+                state,
+                title,
+                full_title=full_title,
+                plain_card_exists=plain_card_exists,
+            )
+            sidecar_fn = partial(
+                record_task_rejection,
                 ws,
-                state_key,
+                rewritten_key,
                 reason,
                 session_id=session_id,
                 role=role,
                 stage=stage,
                 model=model,
                 state=state,
+                source_title=source_key,
             )
 
         if err_resp := _write_board_and_sidecar(
