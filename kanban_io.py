@@ -285,12 +285,27 @@ _REJECTED_COLLISION_SUFFIX_RE = re.compile(
 _REWORK_COLLISION_SUFFIX_RE = re.compile(
     r"^(?P<base>.+) \(#(?P<num>\d+)\)$"
 )
-_DESCRIBED_REJECTED_KEY_RE = re.compile(
-    r"^(?P<head>.+?) - (?P<desc>.+?) \[REJECTED: .*; rework: Rework: (?P<rework_target>.+)\]$"
-)
 _PLAIN_REJECTED_KEY_RE = re.compile(
     r"^(?P<head>.+?) - REJECTED: .*; rework: Rework: (?P<rework_target>.+)$"
 )
+_SECTION_HEADER_RE = re.compile(r"^##\s+(?:\d+\.\s+)?(.+)", re.IGNORECASE)
+
+
+def normalize_section_bucket(section_name: str) -> str:
+    """Map markdown column headers to canonical buckets matching `LocalBoard.parse`."""
+    cleaned = section_name.strip()
+    normalized = cleaned.upper()
+    if "BACKLOG" in normalized:
+        return "Backlog"
+    if "TO DO" in normalized or "TODO" in normalized:
+        return "Todo"
+    if "DOING" in normalized or "IN PROGRESS" in normalized:
+        return "InProgress"
+    if "REVIEW" in normalized:
+        return "Review"
+    if "DONE" in normalized or "COMPLETE" in normalized:
+        return "Done"
+    return cleaned
 
 
 def _match_rejected_base_title(head: str, rework_target: str) -> Optional[str]:
@@ -309,26 +324,45 @@ def _match_rejected_base_title(head: str, rework_target: str) -> Optional[str]:
     return None
 
 
-def extract_rejected_source_key(task_title: str) -> Optional[str]:
-    """Derive the pre-rejection state key from a rewritten DONE rejection title.
+def extract_rejected_source_key(
+    task_title: str,
+    *,
+    known_keys: Optional[object] = None,
+) -> Optional[str]:
+    """Derive the immediately preceding state key from a rewritten DONE rejection title.
 
-    Handles both plain cards (`Title - REJECTED: ...; rework: Rework: Title`)
-    and described cards (`Title - desc [REJECTED: ...; rework: Rework: Title]`),
-    including collision-disambiguated DONE titles (`Title (rejected #2)`) and
-    rework pointers (`Rework: Title (#2)`).
+    Removes only the final rejection annotation so re-rejected cards resolve to
+    their immediately preceding annotated key, preserves literal rejection
+    markers and exact leading whitespace in descriptions, and handles collision
+    suffixes (`Title (rejected #2)` and `Rework: Title (#2)`).
     """
     if not isinstance(task_title, str) or "REJECTED: " not in task_title:
         return None
     stripped = task_title.strip()
-    desc_match = _DESCRIBED_REJECTED_KEY_RE.match(stripped)
-    if desc_match:
-        base = _match_rejected_base_title(
-            desc_match.group("head").strip(),
-            desc_match.group("rework_target").strip(),
-        )
-        if base:
-            desc = desc_match.group("desc").strip()
-            return f"{base} - {desc}" if desc else base
+    marker = " [REJECTED: "
+    if stripped.endswith("]") and marker in stripped:
+        candidates: list = []
+        search_end = len(stripped)
+        while True:
+            idx = stripped.rfind(marker, 0, search_end)
+            if idx == -1:
+                break
+            prefix = stripped[:idx]
+            suffix = stripped[idx + len(marker):-1]
+            rework_sep = "; rework: Rework: "
+            rework_idx = suffix.rfind(rework_sep)
+            if rework_idx != -1 and " - " in prefix:
+                rework_target = suffix[rework_idx + len(rework_sep):].strip()
+                head_raw, desc_raw = prefix.split(" - ", 1)
+                base = _match_rejected_base_title(head_raw.strip(), rework_target)
+                if base and desc_raw:
+                    candidate = f"{base} - {desc_raw}"
+                    if known_keys is not None and candidate in known_keys:
+                        return candidate
+                    candidates.append(candidate)
+            search_end = idx
+        if candidates:
+            return candidates[0]
     plain_match = _PLAIN_REJECTED_KEY_RE.match(stripped)
     if plain_match:
         return _match_rejected_base_title(
@@ -339,79 +373,108 @@ def extract_rejected_source_key(task_title: str) -> Optional[str]:
 
 
 def collect_board_task_entries(lines: list) -> Tuple[set, list, set]:
-    """Collect task rows inside `## <column>` sections in document order.
+    """Collect task rows inside `## <column>` sections grouped like `LocalBoard.parse`.
 
-    Ignores preamble lines before the first column header and applies the same
-    per-column bare-title deduplication as `list_tasks` and `LocalBoard.parse`.
+    Ignores preamble lines before the first column header, groups repeated
+    sections into the first-seen bucket for that section (matching both
+    `list_tasks` and `LocalBoard.parse`), and applies per-bucket bare-title
+    deduplication.
 
     Returns `(plain_titles, described_entries, active_full_titles)` where:
       - `plain_titles`: set of bare titles that appear without a description
-      - `described_entries`: ordered list of `(bare_title, full_text)` pairs
+      - `described_entries`: ordered list of `(bare_title, full_text)` pairs in
+        grouped bucket order matching first-sync order
       - `active_full_titles`: set of all active task full-text keys on the board
     """
     plain_titles: set = set()
-    described_entries: list = []
     active_full_titles: set = set()
-    seen_per_column: dict = {}
-    current_column: Optional[str] = None
+    buckets: dict = {}
+    seen_per_bucket: dict = {}
+    current_bucket: Optional[str] = None
 
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("## "):
-            name = stripped[3:].strip()
-            current_column = name or None
-            if current_column is not None:
-                seen_per_column.setdefault(current_column, set())
+        header_match = _SECTION_HEADER_RE.match(stripped)
+        if header_match:
+            name = header_match.group(1).strip()
+            current_bucket = normalize_section_bucket(name) if name else None
+            if current_bucket is not None:
+                buckets.setdefault(current_bucket, [])
+                seen_per_bucket.setdefault(current_bucket, set())
             continue
-        if not current_column:
+        if not current_bucket:
             continue
         parsed = parse_task_title_with_description(line)
         if parsed is None:
             continue
         bare_title, description = parsed
-        if bare_title in seen_per_column[current_column]:
+        if bare_title in seen_per_bucket[current_bucket]:
             continue
-        seen_per_column[current_column].add(bare_title)
+        seen_per_bucket[current_bucket].add(bare_title)
         full_text = extract_full_task_text(line)
         if full_text:
             active_full_titles.add(full_text)
         if description is None:
             plain_titles.add(bare_title)
         elif full_text:
-            described_entries.append((bare_title, full_text))
+            buckets[current_bucket].append((bare_title, full_text))
 
+    described_entries = [
+        entry
+        for entries in buckets.values()
+        for entry in entries
+    ]
     return plain_titles, described_entries, active_full_titles
 
 
-def legacy_bare_provenance_owners(
-    lines: list,
+def plan_provenance_ownership(
+    ordered_full_titles: list,
     state: Optional[dict],
-) -> Tuple[set, dict, dict]:
-    """Compute single-owner fallback maps matching `sync_kanban` ownership.
+) -> dict:
+    """Compute the deterministic single-owner fallback map `{full_title: source_key}`.
 
-    Returns `(plain_titles, bare_owners, rejected_owners)`:
-      - `plain_titles`: bare titles that have a plain card inside a column
-      - `bare_owners`: `{bare_title: full_text}` for the single described card
-        (first in document order) allowed to claim a legacy unsynced bare-title
-        provenance record
-      - `rejected_owners`: `{full_text: source_key}` for the single rewritten
-        DONE card (first in document order) allowed to read an unmigrated
-        rejection source record after a metadata-free rejection
+    Shared by verbose listing / MCP tools and `sync_kanban` (both CREATE and
+    pending-CREATE recovery) so each legacy unsynced bare-title record and each
+    inactive rejection source record is claimed by at most one card and in the
+    exact same order across pre-sync reads and sync binding.
     """
-    plain_titles, described_entries, active_full_titles = collect_board_task_entries(lines)
     tasks = (
         state.get("tasks")
         if isinstance(state, dict) and isinstance(state.get("tasks"), dict)
         else {}
     )
-    bare_owners: dict = {}
-    rejected_owners: dict = {}
+    active_full_titles: set = set()
+    plain_titles: set = set()
+    described_entries: list = []
+
+    for full_text in ordered_full_titles:
+        if not isinstance(full_text, str) or not full_text.strip():
+            continue
+        canonical = full_text.strip()
+        active_full_titles.add(canonical)
+        if " - " in canonical:
+            bare_title = canonical.split(" - ", 1)[0].strip()
+            described_entries.append((bare_title, canonical))
+        else:
+            plain_titles.add(canonical)
+
+    owners: dict = {}
     claimed_keys: set = set()
 
-    for bare_title, full_text in described_entries:
+    # If a rewritten rejection row is already bound/recorded in `tasks` (for
+    # example from a metadata-bearing rejection or an earlier CREATE before an
+    # interrupted sync), its source key is already claimed and must not be
+    # copied onto another card.
+    for _bare, full_text in described_entries:
         if full_text in tasks:
+            existing_src = extract_rejected_source_key(full_text, known_keys=tasks)
+            if existing_src and existing_src != full_text:
+                claimed_keys.add(existing_src)
+
+    for bare_title, full_text in described_entries:
+        if full_text in tasks or full_text in owners:
             continue
-        source_key = extract_rejected_source_key(full_text)
+        source_key = extract_rejected_source_key(full_text, known_keys=tasks)
         if (
             source_key
             and source_key != full_text
@@ -419,7 +482,7 @@ def legacy_bare_provenance_owners(
             and source_key not in claimed_keys
             and isinstance(tasks.get(source_key), dict)
         ):
-            rejected_owners[full_text] = source_key
+            owners[full_text] = source_key
             claimed_keys.add(source_key)
             continue
         fallback_bare = (
@@ -434,12 +497,40 @@ def legacy_bare_provenance_owners(
             and fallback_bare in tasks
             and is_unsynced_provenance_record(tasks[fallback_bare])
         ):
-            if fallback_bare == bare_title:
-                bare_owners[bare_title] = full_text
-            else:
-                rejected_owners[full_text] = fallback_bare
+            owners[full_text] = fallback_bare
             claimed_keys.add(fallback_bare)
 
+    return owners
+
+
+def legacy_bare_provenance_owners(
+    lines: list,
+    state: Optional[dict],
+) -> Tuple[set, dict, dict]:
+    """Compute single-owner fallback maps matching `sync_kanban` ownership.
+
+    Returns `(plain_titles, bare_owners, rejected_owners)` derived from the
+    shared `plan_provenance_ownership` rule over grouped board sections.
+    """
+    plain_titles, described_entries, active_full_titles = collect_board_task_entries(lines)
+    ordered_full_titles = list(plain_titles) + [full_text for _, full_text in described_entries]
+    # Keep `active_full_titles` complete even if a plain title was also listed.
+    for full_text in active_full_titles:
+        if full_text not in plain_titles and all(
+            ft != full_text for _, ft in described_entries
+        ):
+            ordered_full_titles.append(full_text)
+    planned = plan_provenance_ownership(ordered_full_titles, state)
+    bare_owners: dict = {}
+    rejected_owners: dict = {}
+    for bare_title, full_text in described_entries:
+        source_key = planned.get(full_text)
+        if source_key is None:
+            continue
+        if source_key == bare_title:
+            bare_owners[bare_title] = full_text
+        else:
+            rejected_owners[full_text] = source_key
     return plain_titles, bare_owners, rejected_owners
 
 
@@ -770,6 +861,25 @@ def _ensure_task_record(state: dict, title: str) -> dict:
     return existing
 
 
+def _migrate_unsynced_source_record(
+    state: dict,
+    title: str,
+    source_title: Optional[str],
+) -> None:
+    """Move an unsynced legacy bare-title record onto `title` before updating."""
+    source_key = (
+        source_title.strip()
+        if isinstance(source_title, str) and source_title.strip()
+        else None
+    )
+    if not source_key or source_key == title:
+        return
+    tasks = state.setdefault("tasks", {})
+    source_record = tasks.get(source_key)
+    if is_unsynced_provenance_record(source_record) and title not in tasks:
+        tasks[title] = tasks.pop(source_key)
+
+
 def record_task_assignment(
     workspace: str,
     title: str,
@@ -779,6 +889,7 @@ def record_task_assignment(
     stage: Optional[str] = None,
     model: Optional[str] = None,
     state: Optional[dict] = None,
+    source_title: Optional[str] = None,
 ) -> None:
     """Persist non-None assignment metadata on add_task / move_task.
 
@@ -787,6 +898,9 @@ def record_task_assignment(
     Existing sync keys (`item_id`, `status`) are preserved untouched.
     When `assigned_session` changes to a different session and `role` or
     `model` is omitted, stale values from the previous assignee are cleared.
+    When `source_title` names a legacy unsynced bare-title record, migrate it
+    onto `title` atomically so moving the card cannot transfer that bare record
+    to another described card.
     """
     title = title.strip()
     session_id = normalize_session_id(session_id)
@@ -794,6 +908,7 @@ def record_task_assignment(
         return
     if state is None:
         state = read_state(workspace)
+    _migrate_unsynced_source_record(state, title, source_title)
     entry = _ensure_task_record(state, title)
     prev_session = normalize_session_id(
         entry.get("assigned_session")
@@ -826,6 +941,7 @@ def record_task_proposal(
     stage: Optional[str] = None,
     model: Optional[str] = None,
     state: Optional[dict] = None,
+    source_title: Optional[str] = None,
 ) -> None:
     """Persist `proposed_by` provenance on `propose_done`.
 
@@ -839,6 +955,7 @@ def record_task_proposal(
     now = utc_now_iso()
     if state is None:
         state = read_state(workspace)
+    _migrate_unsynced_source_record(state, title, source_title)
     entry = _ensure_task_record(state, title)
     if stage is not None:
         entry["stage"] = stage
@@ -861,6 +978,7 @@ def record_task_approval(
     stage: Optional[str] = None,
     model: Optional[str] = None,
     state: Optional[dict] = None,
+    source_title: Optional[str] = None,
 ) -> None:
     """Persist `approved_by` provenance on `approve_done` or REVIEW-to-DONE move.
 
@@ -874,6 +992,7 @@ def record_task_approval(
         return
     if state is None:
         state = read_state(workspace)
+    _migrate_unsynced_source_record(state, title, source_title)
 
     now = utc_now_iso()
     entry = _ensure_task_record(state, title)

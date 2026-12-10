@@ -33,6 +33,7 @@ from kanban_io import (
     discover_columns,
     extract_full_task_text,
     extract_task_provenance,
+    is_unsynced_provenance_record,
     kanban_lock,
     legacy_bare_provenance_owners,
     normalize_session_id,
@@ -58,7 +59,8 @@ from .provision import provision_project, validate_install_mode
 # add_task call create or shadow board structure.
 _TASK_LINE_PREFIX_RE = re.compile(r"^\*\s+\[")
 _LEADING_CHECKBOX_RE = re.compile(r"^(\s*[\*\-]\s+)\[[ xX]\]")
-_LINE_BREAK_RE = re.compile(r"\s*(?:\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029])+\s*")
+_LINE_BREAK_CHARS = frozenset("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
 _EMPTY_STATE_UNLINK_KEYS = frozenset({
     "schema_version",
     "repo_node_id",
@@ -204,10 +206,19 @@ def _parse_task_title(line: str) -> Optional[str]:
 
 
 def _normalize_single_line_text(text: str) -> str:
-    """Collapse line breaks to spaces while keeping single-line text unchanged."""
-    if not _LINE_BREAK_RE.search(text):
+    """Collapse whitespace runs containing line breaks to spaces in linear time.
+
+    Single-line text without any line-break character is returned verbatim.
+    """
+    if not any(ch in _LINE_BREAK_CHARS for ch in text):
         return text
-    return _LINE_BREAK_RE.sub(" ", text).strip()
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    return _WHITESPACE_RUN_RE.sub(
+        lambda m: " " if any(ch in _LINE_BREAK_CHARS for ch in m.group(0)) else m.group(0),
+        stripped,
+    )
 
 
 def _format_rework_entries(
@@ -251,41 +262,36 @@ def _format_rework_entries(
 def _find_task_column(
     lines: list,
     title: str,
+    *,
+    preferred_column: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[int], Optional[str]]:
     """Walk the board and locate the task by exact-title equality.
 
     Iterates `lines` looking for `## <column>` headers and task entries.
-    For each task line, parses the title via `_parse_task_title` and
-    compares for equality. Returns the first match in document order
-    (BACKLOG -> TODO -> DOING -> REVIEW -> DONE per the canonical
-    5-column schema).
-
-    Args:
-        lines: kanban file split on '\n' (typical caller pattern).
-        title: exact title to locate.
-
-    Returns:
-        (column_name, line_index, line_text) if found.
-        (None, None, None) if no match anywhere on the board.
-
-    Behavior matches the inline walks in propose_done / approve_done /
-    reject_review (Bundle 1). First match in document order wins -- on
-    a board with duplicate titles across columns, the earlier column
-    (in section order) is returned. Duplicate detection / dedup is a
-    separate concern (D4); this helper does not warn or reject.
+    When `preferred_column` is provided (for example `"REVIEW"` in
+    `approve_done`/`reject_review` or `"DOING"` in `propose_done`), returns a
+    match in that column first so an earlier column carrying the same bare
+    title does not mask the actionable card. Otherwise returns the first match
+    in document order.
     """
+    first_match: Tuple[Optional[str], Optional[int], Optional[str]] = (None, None, None)
     current_column: Optional[str] = None
     for i, line in enumerate(lines):
         s = line.strip()
         if s.startswith("## "):
-            current_column = s[3:].strip()
+            current_column = s[3:].strip() or None
             continue
         if current_column is None:
             continue
         parsed = _parse_task_title(line)
         if parsed is not None and parsed == title:
-            return current_column, i, line
-    return None, None, None
+            if preferred_column is not None and current_column == preferred_column:
+                return current_column, i, line
+            if first_match[0] is None:
+                first_match = (current_column, i, line)
+                if preferred_column is None:
+                    return first_match
+    return first_match
 
 
 def validate_task_title(title: str) -> Tuple[bool, Optional[str]]:
@@ -377,21 +383,46 @@ def _check_reviewer_role_prelock(
 
 
 def _column_bare_titles(lines: list, column: str) -> set:
-    """Return bare task titles inside `## <column>` only."""
+    """Return bare task titles across every `## <column>` section on the board."""
     titles: set = set()
-    in_column = False
+    current_column: Optional[str] = None
     for line in lines:
         s = line.strip()
-        if s == f"## {column}":
-            in_column = True
+        if s.startswith("## "):
+            current_column = s[3:].strip() or None
             continue
-        if s.startswith("## ") and in_column:
-            break
-        if in_column:
+        if current_column == column:
             parsed = _parse_task_title(line)
             if parsed is not None:
                 titles.add(parsed)
     return titles
+
+
+def _resolve_mutation_write_keys(
+    state: Optional[dict],
+    resolved_state_key: str,
+    full_title: Optional[str],
+) -> Tuple[str, Optional[str]]:
+    """Return `(target_key, source_key_to_migrate)` for a metadata-bearing write.
+
+    When a described card resolved to an unsynced legacy bare-title record,
+    migrate that bare record onto the card's full key in the same locked write
+    so moving the card cannot transfer the bare record to another card.
+    """
+    canonical_full = (
+        full_title.strip()
+        if isinstance(full_title, str) and full_title.strip()
+        else None
+    )
+    if (
+        canonical_full
+        and canonical_full != resolved_state_key
+        and isinstance(state, dict)
+        and isinstance(state.get("tasks"), dict)
+        and is_unsynced_provenance_record(state["tasks"].get(resolved_state_key))
+    ):
+        return canonical_full, resolved_state_key
+    return resolved_state_key, None
 
 
 def _resolve_board_task_state_key(
@@ -944,27 +975,32 @@ def _move_task(
                 if resolved_state_key is not None
                 else _resolve_board_task_state_key(lines, state, title, full_title)
             )
+            write_key, migrate_from = _resolve_mutation_write_keys(
+                state, state_key, full_title
+            )
             if to_column == "DONE":
                 sidecar_fn = partial(
                     record_task_approval,
                     ws,
-                    state_key,
+                    write_key,
                     session_id=session_id,
                     role=role,
                     stage=stage,
                     model=model,
                     state=state,
+                    source_title=migrate_from,
                 )
             else:
                 sidecar_fn = partial(
                     record_task_assignment,
                     ws,
-                    state_key,
+                    write_key,
                     session_id=session_id,
                     role=role,
                     stage=stage,
                     model=model,
                     state=state,
+                    source_title=migrate_from,
                 )
 
         if err_resp := _write_board_and_sidecar(
@@ -1268,7 +1304,9 @@ def _propose_done(
                 )
 
         lines = content.split('\n')
-        found_in_column, found_index, found_line = _find_task_column(lines, title)
+        found_in_column, found_index, found_line = _find_task_column(
+            lines, title, preferred_column="DOING"
+        )
 
         if found_in_column is None:
             return _error(
@@ -1313,15 +1351,19 @@ def _propose_done(
                 if resolved_state_key is not None
                 else _resolve_board_task_state_key(lines, state, title, full_title)
             )
+            write_key, migrate_from = _resolve_mutation_write_keys(
+                state, state_key, full_title
+            )
             sidecar_fn = partial(
                 record_task_proposal,
                 ws,
-                state_key,
+                write_key,
                 session_id=session_id,
                 role=role,
                 stage=stage,
                 model=model,
                 state=state,
+                source_title=migrate_from,
             )
 
         if err_resp := _write_board_and_sidecar(
@@ -1390,7 +1432,9 @@ def _approve_done(
                 )
 
         lines = content.split('\n')
-        found_in_column, found_index, found_line = _find_task_column(lines, title)
+        found_in_column, found_index, found_line = _find_task_column(
+            lines, title, preferred_column="REVIEW"
+        )
         full_title = extract_full_task_text(found_line) if found_line is not None else None
         resolved_state_key = (
             _resolve_board_task_state_key(lines, state, title, full_title)
@@ -1447,15 +1491,19 @@ def _approve_done(
                 if resolved_state_key is not None
                 else _resolve_board_task_state_key(lines, state, title, full_title)
             )
+            write_key, migrate_from = _resolve_mutation_write_keys(
+                state, state_key, full_title
+            )
             sidecar_fn = partial(
                 record_task_approval,
                 ws,
-                state_key,
+                write_key,
                 session_id=session_id,
                 role=role,
                 stage=stage,
                 model=model,
                 state=state,
+                source_title=migrate_from,
             )
 
         if err_resp := _write_board_and_sidecar(
@@ -1543,16 +1591,13 @@ def _reject_review(
                 )
 
         lines = content.split('\n')
-        found_in_column, found_index, found_line = _find_task_column(lines, title)
-        full_title = extract_full_task_text(found_line) if found_line is not None else None
-        parsed_found = (
-            _parse_task_title_with_description(found_line)
-            if found_line is not None
-            else None
+        found_in_column, found_index, found_line = _find_task_column(
+            lines, title, preferred_column="REVIEW"
         )
+        full_title = extract_full_task_text(found_line) if found_line is not None else None
         orig_description = (
-            parsed_found[1]
-            if parsed_found is not None and parsed_found[1]
+            full_title.split(" - ", 1)[1]
+            if full_title is not None and " - " in full_title
             else None
         )
         resolved_state_key = (

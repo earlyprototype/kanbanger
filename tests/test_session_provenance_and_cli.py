@@ -2008,12 +2008,22 @@ def test_separate_rejections_of_same_bare_title_keep_distinct_done_records_and_h
     project = _OfflineDraftProject()
     Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
     synced = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    done_synced = [
-        rec for rec in synced["tasks"].values() if rec.get("status") == "Done"
-    ]
+    done_synced = {
+        key: rec
+        for key, rec in synced["tasks"].items()
+        if rec.get("status") == "Done"
+    }
     assert len(done_synced) == 2
-    assert {rec["assigned_session"] for rec in done_synced} == {"w-1", "w-2"}
-    assert {rec["rejected_by"]["session_id"] for rec in done_synced} == {"pm-1", "pm-2"}
+    first_rec = next(rec for key, rec in done_synced.items() if "first scope" in key)
+    second_rec = next(rec for key, rec in done_synced.items() if "second scope" in key)
+    assert (first_rec["assigned_session"], first_rec["rejected_by"]["session_id"]) == (
+        "w-1",
+        "pm-1",
+    )
+    assert (second_rec["assigned_session"], second_rec["rejected_by"]["session_id"]) == (
+        "w-2",
+        "pm-2",
+    )
 
 
 @pytest.mark.parametrize("pre_sync", [True, False], ids=["synced-card", "unsynced-card"])
@@ -2073,6 +2083,308 @@ def test_zero_metadata_rejection_of_described_card_preserves_provenance_through_
     assert len(done_post) == 1
     assert done_post[0]["assigned_session"] == "w-dz"
     assert done_post[0]["proposed_by"]["session_id"] == "w-dz"
+
+
+def test_metadata_free_rejection_preserves_literal_marker_and_leading_spaces_in_description(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"](
+        "MarkerTask",
+        "DOING",
+        description="before [REJECTED: note",
+        session_id="w-mark",
+        role="worker",
+    )
+    registered_tools["propose_done"]("MarkerTask", session_id="w-mark", role="worker")
+    registered_tools["add_task"](
+        "SpacedTask",
+        "DOING",
+        description="  padded details",
+        session_id="w-pad",
+        role="worker",
+    )
+    registered_tools["propose_done"]("SpacedTask", session_id="w-pad", role="worker")
+
+    before = sidecar_path.read_bytes()
+    assert json.loads(
+        registered_tools["reject_review"]("MarkerTask", reason="Needs fix")
+    )["success"] is True
+    assert json.loads(
+        registered_tools["reject_review"]("SpacedTask", reason="Needs spacing")
+    )["success"] is True
+    assert sidecar_path.read_bytes() == before
+
+    done_pre = json.loads(registered_tools["list_tasks"](column="DONE", verbose=True))["DONE"]
+    by_title_pre = {item["title"]: item for item in done_pre}
+    assert by_title_pre["MarkerTask"]["assigned_session"] == "w-mark"
+    assert by_title_pre["SpacedTask"]["assigned_session"] == "w-pad"
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    synced = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    marker_key = (
+        "MarkerTask - before [REJECTED: note "
+        "[REJECTED: Needs fix; rework: Rework: MarkerTask]"
+    )
+    spaced_key = (
+        "SpacedTask -   padded details "
+        "[REJECTED: Needs spacing; rework: Rework: SpacedTask]"
+    )
+    assert synced["tasks"][marker_key]["assigned_session"] == "w-mark"
+    assert synced["tasks"][spaced_key]["assigned_session"] == "w-pad"
+    assert "MarkerTask - before [REJECTED: note" not in synced["tasks"]
+    assert "SpacedTask -   padded details" not in synced["tasks"]
+
+
+def test_re_rejecting_synced_rejected_card_without_metadata_resolves_preceding_key(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"](
+        "RepeatRej", "DOING", description="details", session_id="w-rr", role="worker"
+    )
+    registered_tools["propose_done"]("RepeatRej", session_id="w-rr", role="worker")
+    assert json.loads(
+        registered_tools["reject_review"](
+            "RepeatRej", reason="First pass", session_id="pm-1", role="pm"
+        )
+    )["success"] is True
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    first_key = (
+        "RepeatRej - details [REJECTED: First pass; rework: Rework: RepeatRej]"
+    )
+    after_first = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    first_item_id = after_first["tasks"][first_key]["item_id"]
+
+    # Move back from DONE to REVIEW and reject again without metadata.
+    assert "Successfully moved" in registered_tools["move_task"](
+        "RepeatRej", "DONE", "REVIEW"
+    )
+    before_second_reject = sidecar_path.read_bytes()
+    rej2 = json.loads(
+        registered_tools["reject_review"]("RepeatRej", reason="Second pass")
+    )
+    assert rej2["success"] is True
+    assert sidecar_path.read_bytes() == before_second_reject
+
+    # Pre-sync verbose DONE listing still surfaces the preceding card's provenance.
+    done_pre = json.loads(registered_tools["list_tasks"](column="DONE", verbose=True))["DONE"]
+    assert len(done_pre) == 1
+    assert done_pre[0]["assigned_session"] == "w-rr"
+    assert done_pre[0]["rejected_by"]["session_id"] == "pm-1"
+
+    # Next sync binds provenance from the immediately preceding annotated key and archives it.
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    after_second = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert first_key not in after_second["tasks"]
+    assert first_item_id in project.archived_item_ids
+    second_done = [
+        rec for rec in after_second["tasks"].values() if rec.get("status") == "Done"
+    ]
+    assert len(second_done) == 1
+    assert second_done[0]["assigned_session"] == "w-rr"
+    assert second_done[0]["proposed_by"]["session_id"] == "w-rr"
+    assert second_done[0]["rejected_by"]["session_id"] == "pm-1"
+
+
+def test_single_owner_bound_provenance_copy_across_double_zero_meta_rejection_and_sync(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"](
+        "BoundTwice", "DOING", description="details", session_id="w-orig", role="worker"
+    )
+    registered_tools["propose_done"]("BoundTwice", session_id="w-orig", role="worker")
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+
+    # First metadata-free rejection.
+    assert json.loads(
+        registered_tools["reject_review"]("BoundTwice", reason="First reject")
+    )["success"] is True
+
+    # Before syncing, add a second identical described card (no provenance) and reject without metadata.
+    registered_tools["add_task"]("BoundTwice", "DOING", description="details")
+    registered_tools["propose_done"]("BoundTwice")
+    assert json.loads(
+        registered_tools["reject_review"]("BoundTwice", reason="Second reject")
+    )["success"] is True
+
+    done_pre = json.loads(registered_tools["list_tasks"](column="DONE", verbose=True))["DONE"]
+    assert len(done_pre) == 2
+    pre_owners = [item["title"] for item in done_pre if item.get("assigned_session") == "w-orig"]
+    assert len(pre_owners) == 1
+
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    done_post = json.loads(registered_tools["list_tasks"](column="DONE", verbose=True))["DONE"]
+    assert len(done_post) == 2
+    post_owners = [item["title"] for item in done_post if item.get("assigned_session") == "w-orig"]
+    assert post_owners == pre_owners
+
+
+def test_legacy_bare_record_migrates_to_full_key_on_metadata_move_and_stays_attached(
+    registered_tools, kanban_workspace: Path
+):
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    registered_tools["add_task"]("Coverage", "TODO", description="first")
+    registered_tools["add_task"]("Coverage", "DOING", description="second")
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "repo_node_id": None,
+                "project_id": None,
+                "board_key": None,
+                "tasks": {
+                    "Coverage": {
+                        "assigned_session": "w-first",
+                        "role": "worker",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    assert "Successfully moved" in registered_tools["move_task"](
+        "Coverage", "TODO", "REVIEW", stage="S2"
+    )
+
+    saved = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert "Coverage" not in saved["tasks"]
+    assert saved["tasks"]["Coverage - first"]["assigned_session"] == "w-first"
+    assert saved["tasks"]["Coverage - first"]["stage"] == "S2"
+
+    verbose = json.loads(registered_tools["list_tasks"](verbose=True))
+    assert verbose["REVIEW"][0]["assigned_session"] == "w-first"
+    assert verbose["REVIEW"][0]["stage"] == "S2"
+    assert "assigned_session" not in verbose["DOING"][0]
+
+    # Review gate still refuses self-approval by the original worker on the moved REVIEW card.
+    denied = json.loads(
+        registered_tools["approve_done"]("Coverage", session_id="w-first")
+    )
+    assert denied["success"] is False
+    assert denied["error_code"] == "unauthorized_worker_approval"
+
+
+def test_repeated_sections_align_legacy_owner_and_collision_detection(
+    registered_tools, kanban_workspace: Path
+):
+    board_path = kanban_workspace / "_kanban.md"
+    sidecar_path = kanban_workspace / ".kanban.json"
+
+    # Empty TODO before DOING, then a second TODO after DOING, plus repeated DONE sections.
+    board_path.write_text(
+        "# Kanban\n\n"
+        "## TODO\n\n"
+        "## DOING\n"
+        "*   [ ] Coverage - second\n\n"
+        "## TODO\n"
+        "*   [ ] Coverage - first\n"
+        "*   [ ] Rework: Collide - Reason: older; Original task: Collide\n\n"
+        "## REVIEW\n"
+        "*   [ ] Collide - fresh scope\n\n"
+        "## DONE\n\n"
+        "## DONE\n"
+        "*   [x] Collide - earlier scope\n",
+        encoding="utf-8",
+    )
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "repo_node_id": None,
+                "project_id": None,
+                "board_key": None,
+                "tasks": {
+                    "Coverage": {
+                        "assigned_session": "w-grouped",
+                        "role": "worker",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Pre-sync verbose listing and first sync both select Coverage - first in grouped TODO.
+    before = json.loads(registered_tools["list_tasks"](verbose=True))
+    assert before["TODO"][0]["description"] == "first"
+    assert before["TODO"][0]["assigned_session"] == "w-grouped"
+    assert "assigned_session" not in before["DOING"][0]
+
+    # Rejecting Collide detects collisions in the SECOND TODO and SECOND DONE sections.
+    rej = json.loads(
+        registered_tools["reject_review"](
+            "Collide", reason="Needs update", session_id="pm-1", role="pm"
+        )
+    )
+    assert rej["success"] is True
+    assert rej["rework"]["title"] == "Rework: Collide (#2)"
+    done_list = json.loads(registered_tools["list_tasks"](column="DONE", verbose=True))["DONE"]
+    assert {item["title"] for item in done_list} == {"Collide", "Collide (rejected #2)"}
+
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+    after = json.loads(registered_tools["list_tasks"](verbose=True))
+    todo_cov = next(item for item in after["TODO"] if item["title"] == "Coverage")
+    assert todo_cov["assigned_session"] == "w-grouped"
+    assert "assigned_session" not in after["DOING"][0]
+
+
+def test_approve_and_reject_select_review_card_even_when_plain_card_exists_in_todo(
+    registered_tools, kanban_workspace: Path, capsys: pytest.CaptureFixture
+):
+    registered_tools["add_task"]("Coverage", "TODO", session_id="w-todo", role="worker")
+    registered_tools["add_task"](
+        "Coverage", "DOING", description="review scope", session_id="w-rev", role="worker"
+    )
+    assert json.loads(
+        registered_tools["propose_done"]("Coverage", session_id="w-rev", role="worker")
+    )["success"] is True
+
+    # Worker who owns the REVIEW card cannot self-approve it even though TODO has plain Coverage.
+    denied = json.loads(
+        registered_tools["approve_done"]("Coverage", session_id="w-rev")
+    )
+    assert denied["success"] is False
+    assert denied["error_code"] == "unauthorized_worker_approval"
+
+    # CLI approve targets the REVIEW card and leaves the TODO card intact.
+    rc = cli.main(["approve", "Coverage", "--project-dir", str(kanban_workspace)])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["success"] is True
+    board_after = json.loads(registered_tools["list_tasks"](verbose=True))
+    assert [item["title"] for item in board_after["TODO"]] == ["Coverage"]
+    assert board_after["DONE"][0]["description"] == "review scope"
+    assert board_after["DONE"][0]["approved_by"]["role"] == "human_cli"
+
+    # Same REVIEW-first lookup works for reject_review / CLI reject, while missing REVIEW keeps invalid_state.
+    still_in_todo = json.loads(
+        registered_tools["reject_review"]("Coverage", reason="Wrong col", role="human_cli")
+    )
+    assert still_in_todo["success"] is False
+    assert still_in_todo["error_code"] == "invalid_state"
+    assert still_in_todo["context"]["current_column"] == "TODO"
+
+
+def test_single_line_normalizer_handles_long_whitespace_runs_in_linear_time():
+    long_spaces = "a" + (" " * 20000) + "b"
+    assert tools_mod._normalize_single_line_text(long_spaces) == long_spaces
+    assert tools_mod._normalize_single_line_text("a  b\n  c  d") == "a  b c  d"
 
 
 
