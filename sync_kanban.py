@@ -22,6 +22,7 @@ from kanban_io import (
     atomic_write_bytes,
     atomic_write_json,
     extract_board_key,
+    extract_rejected_source_key,
     is_provenance_only_state,
     is_unsynced_provenance_record,
     kanban_lock,
@@ -565,28 +566,39 @@ class StateManager:
         tasks = self.state["tasks"]
         existing = tasks.get(task_title)
         if not isinstance(existing, dict) and " - " in task_title:
-            bare_title = task_title.split(" - ", 1)[0].strip()
+            rejected_source = extract_rejected_source_key(task_title)
             if (
-                bare_title
-                and bare_title != task_title
-                and (active_titles is None or bare_title not in active_titles)
+                rejected_source
+                and rejected_source != task_title
+                and (active_titles is None or rejected_source not in active_titles)
             ):
-                bare_record = tasks.get(bare_title)
-                if is_unsynced_provenance_record(bare_record):
-                    existing = tasks.pop(bare_title)
+                source_record = tasks.get(rejected_source)
+                if is_unsynced_provenance_record(source_record):
+                    existing = tasks.pop(rejected_source)
                     tasks[task_title] = existing
-                elif (
-                    " - REJECTED: " in task_title
-                    and isinstance(bare_record, dict)
-                    and bare_record.get("item_id")
-                ):
+                elif isinstance(source_record, dict) and source_record.get("item_id"):
                     copied = {
                         k: copy.deepcopy(v)
-                        for k, v in bare_record.items()
+                        for k, v in source_record.items()
                         if k in PROVENANCE_KEYS
                     }
                     if copied:
                         existing = copied
+                        tasks[task_title] = existing
+            if not isinstance(existing, dict):
+                fallback_bare = (
+                    rejected_source.split(" - ", 1)[0].strip()
+                    if rejected_source
+                    else task_title.split(" - ", 1)[0].strip()
+                )
+                if (
+                    fallback_bare
+                    and fallback_bare != task_title
+                    and (active_titles is None or fallback_bare not in active_titles)
+                ):
+                    bare_record = tasks.get(fallback_bare)
+                    if is_unsynced_provenance_record(bare_record):
+                        existing = tasks.pop(fallback_bare)
                         tasks[task_title] = existing
         if isinstance(existing, dict):
             existing["item_id"] = item_id

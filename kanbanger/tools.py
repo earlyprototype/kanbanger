@@ -29,10 +29,12 @@ from kanban_io import (
     PROVENANCE_KEYS,
     atomic_write_bytes,
     atomic_write_text,
+    collect_board_task_entries,
     discover_columns,
     extract_full_task_text,
     extract_task_provenance,
     kanban_lock,
+    legacy_bare_provenance_owners,
     normalize_session_id,
     parse_task_title_with_description as _parse_task_title_with_description,
     read_all_task_provenance,
@@ -56,6 +58,7 @@ from .provision import provision_project, validate_install_mode
 # add_task call create or shadow board structure.
 _TASK_LINE_PREFIX_RE = re.compile(r"^\*\s+\[")
 _LEADING_CHECKBOX_RE = re.compile(r"^(\s*[\*\-]\s+)\[[ xX]\]")
+_LINE_BREAK_RE = re.compile(r"\s*(?:\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029])+\s*")
 _EMPTY_STATE_UNLINK_KEYS = frozenset({
     "schema_version",
     "repo_node_id",
@@ -200,26 +203,46 @@ def _parse_task_title(line: str) -> Optional[str]:
     return parsed[0] if parsed is not None else None
 
 
-def _format_rework_entries(title: str, reason: str) -> Tuple[str, str]:
+def _normalize_single_line_text(text: str) -> str:
+    """Collapse line breaks to spaces while keeping single-line text unchanged."""
+    if not _LINE_BREAK_RE.search(text):
+        return text
+    return _LINE_BREAK_RE.sub(" ", text).strip()
+
+
+def _format_rework_entries(
+    title: str,
+    reason: str,
+    *,
+    description: Optional[str] = None,
+    done_title: Optional[str] = None,
+    rework_title: Optional[str] = None,
+) -> Tuple[str, str]:
     """Return the (done-line, rework-line) pair for a Pattern C reject.
 
     done-line:   re-emits the original task with [x] checkbox and a
                  REJECTED annotation + pointer to the Rework task.
-                 Title is preserved verbatim so downstream parsers
-                 still match the same key.
+                 When the original card carried a description, preserve it
+                 so distinct described cards keep separate identities and
+                 can still be linked back to their pre-rejection records.
     rework-line: the new Rework task with the reason as its description
                  plus a pointer back to the original.
 
     Lines are returned WITHOUT trailing newlines so they slot directly
     into a `content.split("\\n")` list — `'\\n'.join(...)` reconstitutes
-    the file. Caller has already validated that `reason` is non-empty.
+    the file. Caller has already validated and normalized `reason`.
     """
-    done_line = (
-        f"*   [x] {title} - REJECTED: {reason}; "
-        f"rework: Rework: {title}"
-    )
+    effective_done_title = done_title or title
+    effective_rework_title = rework_title or f"Rework: {title}"
+    annotation = f"REJECTED: {reason}; rework: {effective_rework_title}"
+    if description:
+        done_line = (
+            f"*   [x] {effective_done_title} - {description} [{annotation}]"
+        )
+    else:
+        done_line = f"*   [x] {effective_done_title} - {annotation}"
     rework_line = (
-        f"*   [ ] Rework: {title} - "
+        f"*   [ ] {effective_rework_title} - "
         f"Reason: {reason}; Original task: {title}"
     )
     return done_line, rework_line
@@ -353,14 +376,53 @@ def _check_reviewer_role_prelock(
     return None
 
 
-def _has_plain_card(lines: list, title: str) -> bool:
-    """Return True if any task line on the board is a plain card (no description) with `title`."""
-    canonical = title.strip()
+def _column_bare_titles(lines: list, column: str) -> set:
+    """Return bare task titles inside `## <column>` only."""
+    titles: set = set()
+    in_column = False
     for line in lines:
-        parsed = _parse_task_title_with_description(line)
-        if parsed is not None and parsed[0] == canonical and parsed[1] is None:
-            return True
-    return False
+        s = line.strip()
+        if s == f"## {column}":
+            in_column = True
+            continue
+        if s.startswith("## ") and in_column:
+            break
+        if in_column:
+            parsed = _parse_task_title(line)
+            if parsed is not None:
+                titles.add(parsed)
+    return titles
+
+
+def _resolve_board_task_state_key(
+    lines: list,
+    state: Optional[dict],
+    title: str,
+    full_title: Optional[str],
+) -> str:
+    """Resolve `state["tasks"]` key using column-bounded single-owner rules."""
+    plain_titles, bare_owners, rejected_owners = legacy_bare_provenance_owners(
+        lines, state
+    )
+    canonical_title = title.strip()
+    canonical_full = (
+        full_title.strip()
+        if isinstance(full_title, str) and full_title.strip()
+        else None
+    )
+    return resolve_task_state_key(
+        state,
+        canonical_title,
+        full_title=canonical_full,
+        plain_card_exists=(canonical_title in plain_titles),
+        allow_bare_fallback=(
+            canonical_full is not None
+            and bare_owners.get(canonical_title) == canonical_full
+        ),
+        rejected_source_key=(
+            rejected_owners.get(canonical_full) if canonical_full else None
+        ),
+    )
 
 
 def _set_task_checkbox(line: str, checked: bool) -> str:
@@ -428,7 +490,7 @@ def _check_reviewer_session_locked(
     state: Optional[dict],
     *,
     full_title: Optional[str] = None,
-    plain_card_exists: bool = False,
+    state_key: Optional[str] = None,
 ) -> Optional[str]:
     """Refuse worker self-approval when `session_id` matches task provenance."""
     clean_sid = normalize_session_id(session_id)
@@ -445,12 +507,12 @@ def _check_reviewer_session_locked(
     if not isinstance(tasks, dict):
         tasks = {}
 
-    state_key = resolve_task_state_key(
-        state,
-        canonical_title,
-        full_title=full_title,
-        plain_card_exists=plain_card_exists,
-    )
+    if state_key is None:
+        state_key = resolve_task_state_key(
+            state,
+            canonical_title,
+            full_title=full_title,
+        )
     task_record = tasks.get(state_key)
     if not isinstance(task_record, dict):
         for raw_key, candidate in tasks.items():
@@ -642,8 +704,11 @@ def _add_task(
             )
 
         task_line = f"*   [ ] {title}"
-        if description:
-            task_line += f" - {description}"
+        normalized_description = (
+            _normalize_single_line_text(description) if description else ""
+        )
+        if normalized_description:
+            task_line += f" - {normalized_description}"
         full_title = extract_full_task_text(task_line)
 
         lines = content.split('\n')
@@ -817,7 +882,11 @@ def _move_task(
                         break
 
         full_title = extract_full_task_text(task_line) if task_line is not None else None
-        plain_card_exists = _has_plain_card(lines, title)
+        resolved_state_key = (
+            _resolve_board_task_state_key(lines, state, title, full_title)
+            if state is not None
+            else None
+        )
 
         if to_column == "DONE":
             if refusal := _check_reviewer_session_locked(
@@ -827,7 +896,7 @@ def _move_task(
                 role,
                 state,
                 full_title=full_title,
-                plain_card_exists=plain_card_exists,
+                state_key=resolved_state_key,
             ):
                 return refusal
 
@@ -870,11 +939,10 @@ def _move_task(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(
-                state,
-                title,
-                full_title=full_title,
-                plain_card_exists=plain_card_exists,
+            state_key = (
+                resolved_state_key
+                if resolved_state_key is not None
+                else _resolve_board_task_state_key(lines, state, title, full_title)
             )
             if to_column == "DONE":
                 sidecar_fn = partial(
@@ -992,7 +1060,7 @@ def _delete_task(
             )
 
         full_title = extract_full_task_text(deleted_line) if deleted_line is not None else None
-        plain_card_exists = _has_plain_card(lines, title)
+        original_lines = list(lines)
         lines.pop(task_index)
         while (
             0 < task_index < len(lines)
@@ -1006,11 +1074,8 @@ def _delete_task(
         if state_exists(ws):
             try:
                 candidate_state = read_state(ws)
-                state_key = resolve_task_state_key(
-                    candidate_state,
-                    title,
-                    full_title=full_title,
-                    plain_card_exists=plain_card_exists,
+                state_key = _resolve_board_task_state_key(
+                    original_lines, candidate_state, title, full_title
                 )
                 existing_record = candidate_state.get("tasks", {}).get(state_key)
                 if isinstance(existing_record, dict) and not existing_record.get("item_id"):
@@ -1089,11 +1154,12 @@ def _list_tasks(
 
     lines = content.split('\n')
     plain_titles_on_board: set = set()
+    bare_owners: dict = {}
+    rejected_owners: dict = {}
     if verbose:
-        for line in lines:
-            parsed_line = _parse_task_title_with_description(line)
-            if parsed_line is not None and parsed_line[1] is None:
-                plain_titles_on_board.add(parsed_line[0])
+        plain_titles_on_board, bare_owners, rejected_owners = (
+            legacy_bare_provenance_owners(lines, raw_state)
+        )
 
     raw_tasks = (
         raw_state.get("tasks", {})
@@ -1130,6 +1196,13 @@ def _list_tasks(
                         title,
                         full_title=full_text,
                         plain_card_exists=(title in plain_titles_on_board),
+                        allow_bare_fallback=(
+                            full_text is not None
+                            and bare_owners.get(title) == full_text
+                        ),
+                        rejected_source_key=(
+                            rejected_owners.get(full_text) if full_text else None
+                        ),
                     )
                     task_prov = extract_task_provenance(raw_tasks.get(state_key))
                     if task_prov:
@@ -1222,7 +1295,11 @@ def _propose_done(
             )
 
         full_title = extract_full_task_text(found_line)
-        plain_card_exists = _has_plain_card(lines, title)
+        resolved_state_key = (
+            _resolve_board_task_state_key(lines, state, title, full_title)
+            if has_meta
+            else None
+        )
         lines.pop(found_index)
         for i, line in enumerate(lines):
             if line.strip() == "## REVIEW":
@@ -1231,11 +1308,10 @@ def _propose_done(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(
-                state,
-                title,
-                full_title=full_title,
-                plain_card_exists=plain_card_exists,
+            state_key = (
+                resolved_state_key
+                if resolved_state_key is not None
+                else _resolve_board_task_state_key(lines, state, title, full_title)
             )
             sidecar_fn = partial(
                 record_task_proposal,
@@ -1316,7 +1392,11 @@ def _approve_done(
         lines = content.split('\n')
         found_in_column, found_index, found_line = _find_task_column(lines, title)
         full_title = extract_full_task_text(found_line) if found_line is not None else None
-        plain_card_exists = _has_plain_card(lines, title)
+        resolved_state_key = (
+            _resolve_board_task_state_key(lines, state, title, full_title)
+            if state is not None
+            else None
+        )
 
         if refusal := _check_reviewer_session_locked(
             title,
@@ -1325,7 +1405,7 @@ def _approve_done(
             role,
             state,
             full_title=full_title,
-            plain_card_exists=plain_card_exists,
+            state_key=resolved_state_key,
         ):
             return refusal
 
@@ -1362,11 +1442,10 @@ def _approve_done(
 
         sidecar_fn = None
         if has_meta:
-            state_key = resolve_task_state_key(
-                state,
-                title,
-                full_title=full_title,
-                plain_card_exists=plain_card_exists,
+            state_key = (
+                resolved_state_key
+                if resolved_state_key is not None
+                else _resolve_board_task_state_key(lines, state, title, full_title)
             )
             sidecar_fn = partial(
                 record_task_approval,
@@ -1423,6 +1502,15 @@ def _reject_review(
             "actionable description.",
             title=title,
         )
+    reason = _normalize_single_line_text(str(reason))
+    if not reason.strip():
+        return _error(
+            ERROR_MISSING_REASON,
+            "reject_review requires a non-empty reason. A rejection "
+            "without context would create a Rework task with no "
+            "actionable description.",
+            title=title,
+        )
 
     clean_sid = normalize_session_id(session_id)
     has_meta = any(
@@ -1457,7 +1545,21 @@ def _reject_review(
         lines = content.split('\n')
         found_in_column, found_index, found_line = _find_task_column(lines, title)
         full_title = extract_full_task_text(found_line) if found_line is not None else None
-        plain_card_exists = _has_plain_card(lines, title)
+        parsed_found = (
+            _parse_task_title_with_description(found_line)
+            if found_line is not None
+            else None
+        )
+        orig_description = (
+            parsed_found[1]
+            if parsed_found is not None and parsed_found[1]
+            else None
+        )
+        resolved_state_key = (
+            _resolve_board_task_state_key(lines, state, title, full_title)
+            if state is not None
+            else None
+        )
 
         if refusal := _check_reviewer_session_locked(
             title,
@@ -1466,7 +1568,7 @@ def _reject_review(
             role,
             state,
             full_title=full_title,
-            plain_card_exists=plain_card_exists,
+            state_key=resolved_state_key,
         ):
             return refusal
 
@@ -1487,7 +1589,13 @@ def _reject_review(
                 expected_column="REVIEW",
             )
 
+        todo_titles = _column_bare_titles(lines, "TODO")
         rework_title = f"Rework: {title}"
+        rework_suffix = 2
+        while rework_title in todo_titles:
+            rework_title = f"Rework: {title} (#{rework_suffix})"
+            rework_suffix += 1
+
         ok, err = validate_task_title(rework_title)
         if not ok:
             return _error(
@@ -1518,8 +1626,58 @@ def _reject_review(
                 missing_columns=missing_columns,
             )
 
-        done_line, rework_line = _format_rework_entries(title, reason)
-        rewritten_key = extract_full_task_text(done_line) or title
+        known_state_tasks: dict = {}
+        if isinstance(state, dict) and isinstance(state.get("tasks"), dict):
+            known_state_tasks = state["tasks"]
+        elif state_exists(ws):
+            try:
+                peek_state = read_state(ws)
+                if isinstance(peek_state.get("tasks"), dict):
+                    known_state_tasks = peek_state["tasks"]
+            except (OSError, ValueError):
+                known_state_tasks = {}
+
+        done_titles = _column_bare_titles(lines, "DONE")
+        remaining_lines = lines[:found_index] + lines[found_index + 1:]
+        _, _, other_board_full_titles = collect_board_task_entries(remaining_lines)
+
+        done_title = title
+        done_line, rework_line = _format_rework_entries(
+            title,
+            reason,
+            description=orig_description,
+            done_title=done_title,
+            rework_title=rework_title,
+        )
+        rewritten_key = extract_full_task_text(done_line) or done_title
+        done_suffix = 2
+        while (
+            done_title in done_titles
+            or rewritten_key in known_state_tasks
+            or rewritten_key in other_board_full_titles
+        ):
+            done_title = f"{title} (rejected #{done_suffix})"
+            done_suffix += 1
+            done_line, rework_line = _format_rework_entries(
+                title,
+                reason,
+                description=orig_description,
+                done_title=done_title,
+                rework_title=rework_title,
+            )
+            rewritten_key = extract_full_task_text(done_line) or done_title
+
+        ok_done, err_done = validate_task_title(done_title)
+        if not ok_done:
+            return _error(
+                ERROR_INVALID_TITLE,
+                f"Rejected DONE task title would be invalid: {err_done}.",
+                title=title,
+                done_title=done_title,
+                max_length=TITLE_MAX_LEN,
+                underlying_error=err_done,
+            )
+
         lines.pop(found_index)
 
         for i, line in enumerate(lines):
@@ -1533,11 +1691,10 @@ def _reject_review(
 
         sidecar_fn = None
         if has_meta:
-            source_key = resolve_task_state_key(
-                state,
-                title,
-                full_title=full_title,
-                plain_card_exists=plain_card_exists,
+            source_key = (
+                resolved_state_key
+                if resolved_state_key is not None
+                else _resolve_board_task_state_key(lines, state, title, full_title)
             )
             sidecar_fn = partial(
                 record_task_rejection,
@@ -1561,7 +1718,7 @@ def _reject_review(
         ):
             return err_resp
 
-    annotation = f"REJECTED: {reason}; rework: Rework: {title}"
+    annotation = f"REJECTED: {reason}; rework: {rework_title}"
     return _ok(
         original={
             "title": title,
@@ -1570,7 +1727,7 @@ def _reject_review(
             "annotation": annotation,
         },
         rework={
-            "title": f"Rework: {title}",
+            "title": rework_title,
             "column": "TODO",
             "reason": reason,
         },

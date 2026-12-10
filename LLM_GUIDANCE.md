@@ -61,7 +61,10 @@ working on it. Changing priority alone does not move a task out of TODO.
 
 REVIEW is the AI/human handoff gate. When you finish a task:
 
-1. Call `propose_done(title)` — this moves it to **REVIEW**, not DONE.
+1. Call `propose_done(title, session_id=..., role="worker")` — this moves it to
+   **REVIEW**, not DONE, and records the proposing session for reviewer checks
+   (see the worked example below; calling `propose_done(title)` without
+   metadata is legacy behaviour).
 2. A human (or a designated reviewer) verifies and calls `approve_done(title)`
    → **DONE**, or `reject_review(title, reason)` to send it back for rework.
 
@@ -79,7 +82,7 @@ any of these fields are supplied, Kanbanger records task provenance in
 Worker sessions should stamp their `session_id` and `role="worker"` when
 claiming and proposing work so reviewer checks can identify the executor:
 
-```text
+```python
 move_task("Build feature", "TODO", "DOING", session_id="worker-1", role="worker")
 propose_done("Build feature", session_id="worker-1", role="worker")
 ```

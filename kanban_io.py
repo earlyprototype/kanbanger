@@ -279,12 +279,178 @@ def extract_full_task_text(line: str) -> Optional[str]:
     return body or None
 
 
+_REJECTED_COLLISION_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+) \(rejected #(?P<num>\d+)\)$"
+)
+_REWORK_COLLISION_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+) \(#(?P<num>\d+)\)$"
+)
+_DESCRIBED_REJECTED_KEY_RE = re.compile(
+    r"^(?P<head>.+?) - (?P<desc>.+?) \[REJECTED: .*; rework: Rework: (?P<rework_target>.+)\]$"
+)
+_PLAIN_REJECTED_KEY_RE = re.compile(
+    r"^(?P<head>.+?) - REJECTED: .*; rework: Rework: (?P<rework_target>.+)$"
+)
+
+
+def _match_rejected_base_title(head: str, rework_target: str) -> Optional[str]:
+    """Return the original bare title when `head` and `rework_target` agree."""
+    if head == rework_target:
+        return head
+    rework_match = _REWORK_COLLISION_SUFFIX_RE.match(rework_target)
+    rework_base = rework_match.group("base") if rework_match else rework_target
+    if head == rework_base:
+        return head
+    head_match = _REJECTED_COLLISION_SUFFIX_RE.match(head)
+    if head_match:
+        head_base = head_match.group("base")
+        if head_base == rework_target or head_base == rework_base:
+            return head_base
+    return None
+
+
+def extract_rejected_source_key(task_title: str) -> Optional[str]:
+    """Derive the pre-rejection state key from a rewritten DONE rejection title.
+
+    Handles both plain cards (`Title - REJECTED: ...; rework: Rework: Title`)
+    and described cards (`Title - desc [REJECTED: ...; rework: Rework: Title]`),
+    including collision-disambiguated DONE titles (`Title (rejected #2)`) and
+    rework pointers (`Rework: Title (#2)`).
+    """
+    if not isinstance(task_title, str) or "REJECTED: " not in task_title:
+        return None
+    stripped = task_title.strip()
+    desc_match = _DESCRIBED_REJECTED_KEY_RE.match(stripped)
+    if desc_match:
+        base = _match_rejected_base_title(
+            desc_match.group("head").strip(),
+            desc_match.group("rework_target").strip(),
+        )
+        if base:
+            desc = desc_match.group("desc").strip()
+            return f"{base} - {desc}" if desc else base
+    plain_match = _PLAIN_REJECTED_KEY_RE.match(stripped)
+    if plain_match:
+        return _match_rejected_base_title(
+            plain_match.group("head").strip(),
+            plain_match.group("rework_target").strip(),
+        )
+    return None
+
+
+def collect_board_task_entries(lines: list) -> Tuple[set, list, set]:
+    """Collect task rows inside `## <column>` sections in document order.
+
+    Ignores preamble lines before the first column header and applies the same
+    per-column bare-title deduplication as `list_tasks` and `LocalBoard.parse`.
+
+    Returns `(plain_titles, described_entries, active_full_titles)` where:
+      - `plain_titles`: set of bare titles that appear without a description
+      - `described_entries`: ordered list of `(bare_title, full_text)` pairs
+      - `active_full_titles`: set of all active task full-text keys on the board
+    """
+    plain_titles: set = set()
+    described_entries: list = []
+    active_full_titles: set = set()
+    seen_per_column: dict = {}
+    current_column: Optional[str] = None
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            name = stripped[3:].strip()
+            current_column = name or None
+            if current_column is not None:
+                seen_per_column.setdefault(current_column, set())
+            continue
+        if not current_column:
+            continue
+        parsed = parse_task_title_with_description(line)
+        if parsed is None:
+            continue
+        bare_title, description = parsed
+        if bare_title in seen_per_column[current_column]:
+            continue
+        seen_per_column[current_column].add(bare_title)
+        full_text = extract_full_task_text(line)
+        if full_text:
+            active_full_titles.add(full_text)
+        if description is None:
+            plain_titles.add(bare_title)
+        elif full_text:
+            described_entries.append((bare_title, full_text))
+
+    return plain_titles, described_entries, active_full_titles
+
+
+def legacy_bare_provenance_owners(
+    lines: list,
+    state: Optional[dict],
+) -> Tuple[set, dict, dict]:
+    """Compute single-owner fallback maps matching `sync_kanban` ownership.
+
+    Returns `(plain_titles, bare_owners, rejected_owners)`:
+      - `plain_titles`: bare titles that have a plain card inside a column
+      - `bare_owners`: `{bare_title: full_text}` for the single described card
+        (first in document order) allowed to claim a legacy unsynced bare-title
+        provenance record
+      - `rejected_owners`: `{full_text: source_key}` for the single rewritten
+        DONE card (first in document order) allowed to read an unmigrated
+        rejection source record after a metadata-free rejection
+    """
+    plain_titles, described_entries, active_full_titles = collect_board_task_entries(lines)
+    tasks = (
+        state.get("tasks")
+        if isinstance(state, dict) and isinstance(state.get("tasks"), dict)
+        else {}
+    )
+    bare_owners: dict = {}
+    rejected_owners: dict = {}
+    claimed_keys: set = set()
+
+    for bare_title, full_text in described_entries:
+        if full_text in tasks:
+            continue
+        source_key = extract_rejected_source_key(full_text)
+        if (
+            source_key
+            and source_key != full_text
+            and source_key not in active_full_titles
+            and source_key not in claimed_keys
+            and isinstance(tasks.get(source_key), dict)
+        ):
+            rejected_owners[full_text] = source_key
+            claimed_keys.add(source_key)
+            continue
+        fallback_bare = (
+            source_key.split(" - ", 1)[0].strip()
+            if source_key
+            else bare_title
+        )
+        if (
+            fallback_bare
+            and fallback_bare not in plain_titles
+            and fallback_bare not in claimed_keys
+            and fallback_bare in tasks
+            and is_unsynced_provenance_record(tasks[fallback_bare])
+        ):
+            if fallback_bare == bare_title:
+                bare_owners[bare_title] = full_text
+            else:
+                rejected_owners[full_text] = fallback_bare
+            claimed_keys.add(fallback_bare)
+
+    return plain_titles, bare_owners, rejected_owners
+
+
 def resolve_task_state_key(
     state: Optional[dict],
     title: str,
     full_title: Optional[str] = None,
     *,
     plain_card_exists: bool = False,
+    allow_bare_fallback: bool = True,
+    rejected_source_key: Optional[str] = None,
 ) -> str:
     """Resolve the `state["tasks"]` key for an existing task.
 
@@ -295,8 +461,9 @@ def resolve_task_state_key(
 
     For backwards compatibility with pre-existing unsynced bare-title records,
     falls back to `title` only when `full_title` is not yet in `state["tasks"]`,
-    no separate plain card with the same bare title exists on the board, and
-    the bare-title entry is an unsynced provenance-only record.
+    no separate plain card with the same bare title exists on the board,
+    `allow_bare_fallback` grants single-card ownership, and the bare-title
+    entry is an unsynced provenance-only record.
     """
     canonical_title = title.strip()
     canonical_full = (
@@ -311,7 +478,14 @@ def resolve_task_state_key(
         if canonical_full in tasks:
             return canonical_full
         if (
-            not plain_card_exists
+            rejected_source_key
+            and rejected_source_key in tasks
+            and isinstance(tasks[rejected_source_key], dict)
+        ):
+            return rejected_source_key
+        if (
+            allow_bare_fallback
+            and not plain_card_exists
             and canonical_title in tasks
             and is_unsynced_provenance_record(tasks[canonical_title])
         ):
@@ -492,21 +666,17 @@ def is_unsynced_provenance_record(task: object) -> bool:
 
 
 def is_provenance_only_state(state: object) -> bool:
-    """Return True when `.kanban.json` holds only local provenance and has never synced."""
+    """Return True when `.kanban.json` holds only local metadata and has never synced."""
     if not isinstance(state, dict) or "pending_create" in state:
         return False
     if state.get("repo_node_id") is not None or state.get("project_id") is not None:
         return False
     tasks = state.get("tasks")
-    if not isinstance(tasks, dict) or not tasks:
+    if not isinstance(tasks, dict):
         return False
-    return not any(
-        isinstance(task, dict) and bool(task.get("item_id"))
-        for task in tasks.values()
-    ) and any(
-        is_unsynced_provenance_record(task)
-        for task in tasks.values()
-    )
+    if not tasks:
+        return True
+    return all(is_unsynced_provenance_record(task) for task in tasks.values())
 
 
 def read_state(workspace: str) -> dict:
