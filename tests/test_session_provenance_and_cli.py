@@ -1714,3 +1714,38 @@ def test_zero_metadata_rejection_of_synced_plain_card_carries_provenance_on_next
     assert "assigned_session" not in after["tasks"][rework_key]
 
 
+def test_sync_status_resource_reports_provenance_only_sidecar_as_unsynced(
+    registered_tools, kanban_workspace: Path
+):
+    from kanbanger.resources import register_resources
+    from tests.conftest import _StubMCPServer
+
+    server = _StubMCPServer()
+    register_resources(server)
+
+    registered_tools["add_task"](
+        "Local provenance task",
+        "DOING",
+        session_id="sess-local-only",
+        role="worker",
+    )
+    assert (kanban_workspace / ".kanban.json").exists()
+
+    before_sync = json.loads(server.resources["github_sync_status"]())
+    assert before_sync == {
+        "synced": False,
+        "synced_tasks": 0,
+        "message": "No sync state found. Board has not been synced to GitHub yet.",
+    }
+
+    board_path = kanban_workspace / "_kanban.md"
+    project = _OfflineDraftProject()
+    Syncer(LocalBoard(str(board_path)), StateManager(str(board_path)), project).sync("owner/repo")
+
+    after_sync = json.loads(server.resources["github_sync_status"]())
+    assert after_sync["synced"] is True
+    assert after_sync["synced_tasks"] == 1
+    assert after_sync["local_task_titles"] == ["Local provenance task"]
+
+
+

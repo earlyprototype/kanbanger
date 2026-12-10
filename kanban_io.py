@@ -491,6 +491,24 @@ def is_unsynced_provenance_record(task: object) -> bool:
     return bool(PROVENANCE_KEYS & task.keys())
 
 
+def is_provenance_only_state(state: object) -> bool:
+    """Return True when `.kanban.json` holds only local provenance and has never synced."""
+    if not isinstance(state, dict) or "pending_create" in state:
+        return False
+    if state.get("repo_node_id") is not None or state.get("project_id") is not None:
+        return False
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict) or not tasks:
+        return False
+    return not any(
+        isinstance(task, dict) and bool(task.get("item_id"))
+        for task in tasks.values()
+    ) and any(
+        is_unsynced_provenance_record(task)
+        for task in tasks.values()
+    )
+
+
 def read_state(workspace: str) -> dict:
     """Read .kanban.json if present; return default schema if absent.
 
