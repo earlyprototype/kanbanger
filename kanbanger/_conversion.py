@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from kanban_io import kanban_lock
+from kanban_io import is_unsynced_provenance_record, kanban_lock
 from sync_kanban import (
     SCHEMA_VERSION, ConfigurationError, GitHubAPIError, GitHubClient,
     LocalBoard, StateManager, _flatten_local_tasks, _load_cli_dotenv,
@@ -59,7 +59,11 @@ def _read_target(board_path: Path, title: str) -> _Target:
             ERROR_BOARD_KEY_MISMATCH, "The board key differs from the one in .kanban.json."
         )
 
-    item_ids = [task["item_id"] for task in saved["tasks"].values()]
+    item_ids = [
+        task["item_id"]
+        for task in saved["tasks"].values()
+        if not is_unsynced_provenance_record(task)
+    ]
     if any(item_id != item_id.strip() for item_id in item_ids):
         raise ConfigurationError("A tracked Project item ID contains extra whitespace in .kanban.json.")
     if len(set(item_ids)) != len(item_ids):

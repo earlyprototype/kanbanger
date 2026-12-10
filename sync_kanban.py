@@ -3,6 +3,7 @@ kanban-project-sync
 
 Sync a markdown kanban board to GitHub Projects.
 """
+import copy
 import re
 import os
 import sys
@@ -17,11 +18,17 @@ from typing import Dict, Iterator, List, NoReturn, Optional, Set, Tuple
 from uuid import uuid4
 
 from kanban_io import (
+    PROVENANCE_KEYS,
     atomic_write_bytes,
     atomic_write_json,
     extract_board_key,
+    extract_rejected_source_key,
+    is_provenance_only_state,
+    is_unsynced_provenance_record,
     kanban_lock,
+    normalize_section_bucket,
     parse_task_title_with_description,
+    plan_provenance_ownership,
     read_board_key,
     unlink_with_retry,
 )
@@ -101,7 +108,7 @@ def build_sync_plan(
 
     for title, to_status in local_flat.items():
         stored = state_tasks.get(title)
-        if stored is None:
+        if stored is None or not stored.get("item_id"):
             operations.append({
                 "action": "CREATE",
                 "title": title,
@@ -121,7 +128,7 @@ def build_sync_plan(
             summary["update"] += 1
 
     for title, stored in state_tasks.items():
-        if title not in local_flat:
+        if title not in local_flat and stored.get("item_id"):
             operations.append({
                 "action": "ARCHIVE",
                 "title": title,
@@ -190,20 +197,7 @@ class LocalBoard:
             section_match = section_pattern.match(line.strip())
             if section_match:
                 section_name = section_match.group(1).strip()
-                # Normalize common section names
-                normalized = section_name.upper()
-                if 'BACKLOG' in normalized:
-                    current_section = 'Backlog'
-                elif 'TO DO' in normalized or 'TODO' in normalized:
-                    current_section = 'Todo'
-                elif 'DOING' in normalized or 'IN PROGRESS' in normalized:
-                    current_section = 'InProgress'
-                elif 'REVIEW' in normalized:
-                    current_section = 'Review'
-                elif 'DONE' in normalized or 'COMPLETE' in normalized:
-                    current_section = 'Done'
-                else:
-                    current_section = section_name
+                current_section = normalize_section_bucket(section_name)
 
                 tasks.setdefault(current_section, [])
                 seen_per_section.setdefault(current_section, set())
@@ -298,11 +292,21 @@ class StateManager:
                     raise ValueError("'tasks' is missing or not an object")
                 if "pending_create" in loaded:
                     pending = loaded["pending_create"]
+                    p_title = pending.get("title") if isinstance(pending, dict) else None
+                    existing_pending = (
+                        tasks.get(p_title)
+                        if isinstance(p_title, str)
+                        else None
+                    )
+                    already_bound = (
+                        isinstance(existing_pending, dict)
+                        and bool(existing_pending.get("item_id"))
+                    )
                     if not (
                         isinstance(pending, dict)
-                        and isinstance(pending.get("title"), str)
-                        and pending["title"]
-                        and pending["title"] not in tasks
+                        and isinstance(p_title, str)
+                        and p_title
+                        and not already_bound
                         and isinstance(pending.get("token"), str)
                         and re.fullmatch(r"[0-9a-f]{32}", pending["token"])
                         and isinstance(loaded.get("project_id"), str)
@@ -312,6 +316,8 @@ class StateManager:
                 for task in tasks.values():
                     if not isinstance(task, dict):
                         raise ValueError("every task record must be an object")
+                    if is_unsynced_provenance_record(task):
+                        continue
                     if not isinstance(task.get("item_id"), str) or not task["item_id"]:
                         raise ValueError(
                             "every task record must contain a non-empty string "
@@ -413,6 +419,8 @@ class StateManager:
                     f"Pending create. Run kanban-sync {self.kanban_file} "
                     "to reconcile it before committing."
                 )
+            if is_provenance_only_state(state):
+                return "missing"
             return "stale" if self.kanban_file.stat().st_mtime_ns > mtime else "current"
         except (OSError, ValueError) as exc:
             raise ConfigurationError(f"Cannot check kanban sync state: {exc}") from exc
@@ -458,11 +466,23 @@ class StateManager:
             self.load()
             raise
 
-    def finish_create(self, item_id: str) -> None:
+    def finish_create(
+        self,
+        item_id: str,
+        *,
+        active_titles: Optional[Set[str]] = None,
+        provenance_owners: Optional[Dict[str, str]] = None,
+    ) -> None:
         """Replace the intent with its binding in one locked checkpoint."""
         if not isinstance(item_id, str) or not item_id:
             raise GitHubAPIError("Missing item ID for pending create")
-        self.update_task(self.state["pending_create"]["title"], item_id, None)
+        self.update_task(
+            self.state["pending_create"]["title"],
+            item_id,
+            None,
+            active_titles=active_titles,
+            provenance_owners=provenance_owners,
+        )
         del self.state["pending_create"]
         self.save_locked()
     
@@ -519,22 +539,101 @@ class StateManager:
         """Get the stored status for a task title."""
         return self.state["tasks"].get(task_title, {}).get("status")
     
-    def update_task(self, task_title: str, item_id: str, status: Optional[str]):
-        """Update or add a task in the state."""
-        self.state["tasks"][task_title] = {
-            "item_id": item_id,
-            "status": status
-        }
+    def update_task(
+        self,
+        task_title: str,
+        item_id: str,
+        status: Optional[str],
+        *,
+        active_titles: Optional[Set[str]] = None,
+        provenance_owners: Optional[Dict[str, str]] = None,
+    ):
+        """Update or add a task in the state, preserving any provenance fields.
+
+        Uses the shared single-owner `provenance_owners` mapping when supplied
+        so each unsynced bare-title record or inactive rejection source record
+        can be bound or copied onto at most one card.
+        """
+        tasks = self.state["tasks"]
+        existing = tasks.get(task_title)
+        if not isinstance(existing, dict) and " - " in task_title:
+            if provenance_owners is not None:
+                source_key = provenance_owners.pop(task_title, None)
+                if source_key and source_key != task_title:
+                    source_record = tasks.get(source_key)
+                    if is_unsynced_provenance_record(source_record):
+                        existing = tasks.pop(source_key)
+                        tasks[task_title] = existing
+                    elif isinstance(source_record, dict) and source_record.get("item_id"):
+                        copied = {
+                            k: copy.deepcopy(v)
+                            for k, v in source_record.items()
+                            if k in PROVENANCE_KEYS
+                        }
+                        if copied:
+                            existing = copied
+                            tasks[task_title] = existing
+            else:
+                rejected_source = extract_rejected_source_key(
+                    task_title, known_keys=tasks
+                )
+                if (
+                    rejected_source
+                    and rejected_source != task_title
+                    and (active_titles is None or rejected_source not in active_titles)
+                ):
+                    source_record = tasks.get(rejected_source)
+                    if is_unsynced_provenance_record(source_record):
+                        existing = tasks.pop(rejected_source)
+                        tasks[task_title] = existing
+                    elif isinstance(source_record, dict) and source_record.get("item_id"):
+                        copied = {
+                            k: copy.deepcopy(v)
+                            for k, v in source_record.items()
+                            if k in PROVENANCE_KEYS
+                        }
+                        if copied:
+                            existing = copied
+                            tasks[task_title] = existing
+                if not isinstance(existing, dict):
+                    fallback_bare = (
+                        rejected_source.split(" - ", 1)[0].strip()
+                        if rejected_source
+                        else task_title.split(" - ", 1)[0].strip()
+                    )
+                    if (
+                        fallback_bare
+                        and fallback_bare != task_title
+                        and (active_titles is None or fallback_bare not in active_titles)
+                    ):
+                        bare_record = tasks.get(fallback_bare)
+                        if is_unsynced_provenance_record(bare_record):
+                            existing = tasks.pop(fallback_bare)
+                            tasks[task_title] = existing
+        if isinstance(existing, dict):
+            existing["item_id"] = item_id
+            existing["status"] = status
+        else:
+            tasks[task_title] = {
+                "item_id": item_id,
+                "status": status
+            }
     
     def remove_task(self, task_title: str):
         """Remove a task from the state."""
         if task_title in self.state["tasks"]:
             del self.state["tasks"][task_title]
+
+    def _has_synced_tasks(self) -> bool:
+        return any(
+            isinstance(task, dict) and bool(task.get("item_id"))
+            for task in self.state["tasks"].values()
+        )
     
     def verify_repository(self, repo_node_id: str) -> None:
         """Keep tracked item IDs bound to their original repository."""
         saved_id = self.state.get("repo_node_id")
-        if self.state["tasks"] and saved_id and saved_id != repo_node_id:
+        if self._has_synced_tasks() and saved_id and saved_id != repo_node_id:
             raise ConfigurationError(
                 "The configured repository differs from the one recorded in "
                 ".kanban.json. Use the repository that owns this sync state."
@@ -544,7 +643,7 @@ class StateManager:
         """Set the repository and project IDs."""
         self.verify_repository(repo_node_id)
         saved_project = self.state.get("project_id")
-        if self.state["tasks"] and saved_project and saved_project != project_id:
+        if self._has_synced_tasks() and saved_project and saved_project != project_id:
             raise ConfigurationError(
                 "Tracked items belong to a different Project. "
                 "Select the Project recorded in .kanban.json."
@@ -978,7 +1077,13 @@ class Syncer:
         with kanban_lock(str(self.state.kanban_file.parent)):
             self._sync_locked(owner, repo_name, project_number)
 
-    def _recover_pending_create(self, project_id: str) -> None:
+    def _recover_pending_create(
+        self,
+        project_id: str,
+        *,
+        active_titles: Optional[Set[str]] = None,
+        provenance_owners: Optional[Dict[str, str]] = None,
+    ) -> None:
         pending = self.state.state.get("pending_create")
         if pending is None:
             return
@@ -1000,12 +1105,16 @@ class Syncer:
                 f"in Project {project_id}. Reconcile {marker} before another CREATE."
             )
         item_id = matches[0]
-        if any(task["item_id"] == item_id for task in self.state.state["tasks"].values()):
+        if any(task.get("item_id") == item_id for task in self.state.state["tasks"].values()):
             raise ConfigurationError(
                 f"The card matching the pending create for {title!r} is already bound. "
                 f"Reconcile {marker} in Project {project_id} before another CREATE."
             )
-        self.state.finish_create(item_id)
+        self.state.finish_create(
+            item_id,
+            active_titles=active_titles,
+            provenance_owners=provenance_owners,
+        )
 
     def _sync_locked(
         self, owner: str, repo_name: str, project_number: Optional[int]
@@ -1013,6 +1122,9 @@ class Syncer:
         """Plan from the latest board and bindings, then checkpoint each mutation."""
         print(f"Parsing {self.board.file_path}...")
         local_tasks = self.board.parse()
+        local_flat = _flatten_local_tasks(local_tasks)
+        ordered_local_titles = list(local_flat.keys())
+        active_titles = set(ordered_local_titles)
         
         print(f"Loading state from {self.state.state_file}...")
         self.state.load()
@@ -1030,15 +1142,27 @@ class Syncer:
         
         self.status_field_id = status_field_id
         self.status_options = status_options
+
+        ownership_titles = list(ordered_local_titles)
+        pending = self.state.state.get("pending_create")
+        if isinstance(pending, dict):
+            pending_title = pending.get("title")
+            if isinstance(pending_title, str) and pending_title not in active_titles:
+                ownership_titles.append(pending_title)
+        provenance_owners = plan_provenance_ownership(
+            ownership_titles, self.state.state
+        )
         
         # Resolve the previous run before planning, even if its task was removed.
-        self._recover_pending_create(project_id)
+        self._recover_pending_create(
+            project_id,
+            active_titles=active_titles,
+            provenance_owners=provenance_owners,
+        )
         self.state.set_project_info(repo_node_id, project_id)
         
         print(f"\nSynchronizing...")
-        plan = build_sync_plan(
-            _flatten_local_tasks(local_tasks), self.state.state["tasks"]
-        )
+        plan = build_sync_plan(local_flat, self.state.state["tasks"])
 
         for operation in plan["operations"]:
             action = operation["action"]
@@ -1058,7 +1182,11 @@ class Syncer:
                 # create_draft_issue and update_item_status leaves state
                 # desynced from GH (state thinks status set; GH has none;
                 # next sync sees stored == desired and skips forever).
-                self.state.finish_create(item_id)
+                self.state.finish_create(
+                    item_id,
+                    active_titles=active_titles,
+                    provenance_owners=provenance_owners,
+                )
 
                 # Set initial status
                 if desired_status in self.status_options:
@@ -1067,7 +1195,13 @@ class Syncer:
                         self.status_options[desired_status]
                     )
                     # Confirmed — persist status
-                    self.state.update_task(title, item_id, desired_status)
+                    self.state.update_task(
+                        title,
+                        item_id,
+                        desired_status,
+                        active_titles=active_titles,
+                        provenance_owners=provenance_owners,
+                    )
                     self.state.save_locked()
                 else:
                     # No matching Status option on the Project. Item is
@@ -1115,6 +1249,18 @@ class Syncer:
                 # D7: persist after each archive so the local state matches
                 # the GH-side archive even if the loop is interrupted.
                 self.state.save_locked()
+
+        # Prune orphaned unsynced local provenance records whose board lines
+        # were removed outside MCP (without archiving any remote item).
+        # Runs after plan operations so active described cards and pending
+        # creates have already bound or migrated their provenance.
+        orphaned_local = [
+            title
+            for title, record in self.state.state["tasks"].items()
+            if title not in local_flat and is_unsynced_provenance_record(record)
+        ]
+        for orphan_title in orphaned_local:
+            self.state.remove_task(orphan_title)
 
         # End-of-loop save remains as a defensive flush; a no-op when
         # per-item saves already covered every mutation, but cheap and

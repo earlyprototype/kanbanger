@@ -12,7 +12,7 @@ import urllib.request
 import urllib.error
 from mcp.server.fastmcp import FastMCP
 
-from kanban_io import discover_columns
+from kanban_io import discover_columns, is_provenance_only_state
 
 from .binding import resolve_workspace
 
@@ -194,8 +194,22 @@ def register_resources(server: FastMCP):
         try:
             with open(state_path, 'r', encoding='utf-8') as f:
                 state = json.load(f)
-            
-            items = state.get("tasks", {})
+
+            if not isinstance(state, dict):
+                raise ValueError("top-level JSON value in .kanban.json is not an object")
+
+            if is_provenance_only_state(state):
+                return json.dumps({
+                    "synced": False,
+                    "synced_tasks": 0,
+                    "message": "No sync state found. Board has not been synced to GitHub yet."
+                }, indent=2)
+
+            items = {
+                title: item
+                for title, item in state.get("tasks", {}).items()
+                if isinstance(item, dict) and item.get("item_id")
+            }
             
             status = {
                 "synced": "pending_create" not in state,

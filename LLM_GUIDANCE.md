@@ -35,13 +35,13 @@ Don't silently create it — tell the user and ask. If they agree, call the
 
 | Tool | Use it to |
 |------|-----------|
-| `list_tasks(column?)` | Read the board (optionally filter to one column) |
-| `add_task(title, column, description?)` | Add a task |
-| `move_task(title, from_column, to_column)` | Move a task between columns |
+| `list_tasks(column?, verbose?)` | Read the board (optionally filter to one column or include descriptions and provenance) |
+| `add_task(title, column, description?, session_id?, role?, stage?, model?)` | Add a task with optional session and stage metadata |
+| `move_task(title, from_column, to_column, session_id?, role?, stage?, model?)` | Move a task between columns |
 | `delete_task(title, column)` | Remove a task |
-| `propose_done(title)` | Move an AI-completed task to REVIEW (see gate below) |
-| `approve_done(title)` | Approve a REVIEW task to DONE (human action) |
-| `reject_review(title, reason)` | Send a REVIEW task back with feedback |
+| `propose_done(title, session_id?, role?, stage?, model?)` | Move an AI-completed task to REVIEW (see gate below) |
+| `approve_done(title, session_id?, role?, stage?, model?)` | Approve a REVIEW task to DONE (human or PM reviewer only) |
+| `reject_review(title, reason, session_id?, role?, stage?, model?)` | Send a REVIEW task back with feedback (human or PM reviewer only) |
 | `sync_to_github(dry_run?)` | Push the board to its GitHub Project |
 | `convert_task_to_issue(title)` | Only on explicit request, permanently convert a tracked draft to an Issue. Use the exact title from `get_sync_status()`. |
 | `get_sync_status()` | Check sync state |
@@ -61,12 +61,50 @@ working on it. Changing priority alone does not move a task out of TODO.
 
 REVIEW is the AI/human handoff gate. When you finish a task:
 
-1. Call `propose_done(title)` — this moves it to **REVIEW**, not DONE.
+1. Call `propose_done(title, session_id=..., role="worker")` — this moves it to
+   **REVIEW**, not DONE, and records the proposing session for reviewer checks
+   (see the worked example below; calling `propose_done(title)` without
+   metadata is legacy behaviour).
 2. A human (or a designated reviewer) verifies and calls `approve_done(title)`
    → **DONE**, or `reject_review(title, reason)` to send it back for rework.
 
 **Never move your own work straight to DONE.** This contract is enforced by the
 tools, not just convention.
+
+### Provenance and worker self-approval refusal
+
+`add_task`, `move_task`, `propose_done`, `approve_done`, and `reject_review`
+accept optional `session_id`, `role`, `stage`, and `model` parameters. When
+any of these fields are supplied, Kanbanger records task provenance in
+`.kanban.json` under the board lock and surfaces it in
+`list_tasks(verbose=True)`.
+
+Worker sessions should stamp their `session_id` and `role="worker"` when
+claiming and proposing work so reviewer checks can identify the executor:
+
+```python
+move_task("Build feature", "TODO", "DOING", session_id="worker-1", role="worker")
+propose_done("Build feature", session_id="worker-1", role="worker")
+```
+
+Calling `propose_done(title)` without `session_id` or `role` is legacy
+behaviour and records no session identity for the reviewer check to compare.
+
+Only `role` and `session_id` drive the reviewer checks (`stage` and `model`
+record provenance only). Worker sessions cannot approve or reject work in
+REVIEW: if `role` is provided and is not an authorised reviewer role (`human`,
+`human_cli`, `human_principal`, `pm`), or if `session_id` matches the task's
+`assigned_session`, `proposed_by.session_id`, or a session recorded with a
+worker role, the server refuses `approve_done`, `reject_review`, and
+`move_task` into DONE with `unauthorized_worker_approval` before modifying the
+board. Two exemptions apply: `role="human_cli"` is exempt from session
+matching, and legacy calls that omit both `session_id` and `role` remain
+allowed (leaving `.kanban.json` untouched when `stage` and `model` are also
+omitted). These checks inspect supplied or hook-stamped metadata rather than
+cryptographic caller authentication. Human operators can review from a
+terminal with `kanbanger approve "<title>"`,
+`kanbanger reject "<title>" --reason "<reason>"`, and
+`kanbanger list --column REVIEW --verbose`.
 
 ## Board format (for reference)
 
